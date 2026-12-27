@@ -1,0 +1,42 @@
+[package]
+name = "eclipse"
+version = "2.0.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+strip = true
+lto = true
+
+[dependencies]
+tempfile="3"
+zip={version="9.10.1", default-features=false,features=["deflate-flate2-zlib-rs"]}
+zeroize="1"
+rpassword="7"
+walkdir="2"
+openssl="0.10"
+serde={version="1",features=["derive"]}
+plist="1"
+native-tls="0.2"
+serde_json = { version = "1.0", features = ["preserve_order", "float_roundtrip"] }
+hmac = "0.12"
+fs2 = "0.4"
+libc = "0.2"
+sha2 = "0.10"
+jiff = "0.2.38"
+crossterm = "0.29"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
+
+[[bin]]
+name = "eclipse"
+path = "native/src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+openssl={version="0.10", features=["vendored"]}
+security-framework="3"
+objc2-local-authentication={version="0.3",features=["block2"]}
+objc2-foundation="0.3"
+block2="0.6"
+objc2="0.6"
+core-foundation="0.10"
+security-framework-sys="2"
