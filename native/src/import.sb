@@ -1,0 +1,32 @@
+(version 1)
+(deny default)
+(import "dyld-support.sb")
+(allow process-fork)
+(allow sysctl-read)
+(allow process-exec file-map-executable file-read*
+    (subpath "/bin") (subpath "/usr/bin")
+    (subpath "/usr/lib") (subpath "/usr/share")
+    (subpath "/System/Library"))
+(allow file-read-metadata (path-ancestors (param "WORK")))
+(allow file-read* (literal "/dev/random") (literal "/dev/urandom") (literal "/private/etc/localtime"))
+(allow file-read* file-write* (literal "/dev/null") (subpath (param "WORK")))
+
+(if (string=? (param "RUNTIME") "python")
+    (begin
+        (allow file-read-metadata
+            (path-ancestors "/Library/Developer/CommandLineTools/Library/Frameworks"
+                            "/Applications/Xcode.app/Contents/Developer/Library/Frameworks"))
+        (allow process-exec file-map-executable file-read*
+            (subpath "/Library/Developer/CommandLineTools/usr")
+            (subpath "/Library/Developer/CommandLineTools/Library/Frameworks")
+            (subpath "/Applications/Xcode.app/Contents/Developer/usr")
+            (subpath "/Applications/Xcode.app/Contents/Developer/Library/Frameworks"))))
+
+(if (string=? (param "RUNTIME") "node")
+    (begin
+        (allow file-read-metadata
+            (path-ancestors "/opt/homebrew/bin/node" "/usr/local/bin/node")
+            (subpath "/opt/homebrew/opt") (subpath "/usr/local/opt"))
+        (allow process-exec file-map-executable file-read*
+            (subpath "/opt/homebrew/Cellar") (subpath "/usr/local/Cellar")
+            (literal "/opt/homebrew/bin/node") (literal "/usr/local/bin/node"))))

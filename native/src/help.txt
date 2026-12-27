@@ -1,0 +1,37 @@
+ECLIPSE 2.0 · Rust CLI
+eclipse [--today | --hub | --local | --version]
+--system --processes --memory --caches --security
+--offline --offline-alerts --history --verify-audit
+--scan [--deep]    --snapshot    --run-due
+infra dashboard | infra status|inventory|volumes|containers|ssh|sftp NOM
+scripts list | scripts run NOM [--dry-run]
+--verify-release BINAIRE SIGNATURE SIGNATAIRES
+--update BINAIRE SIGNATURE
+doctor   --run-due --dry-run   --touch-id-check
+--metrics         Graphiques des performances
+--restore-test    Essai de restauration sur un fichier témoin
+--process-manager   Processus du Mac
+--schedule          Configurer la planification macOS
+--schedule-preview  Afficher le fichier plist sans installation
+--notifications     Historique et priorités
+--backups           Calendrier, copies et restaurations
+--live              Supervision interactive
+--queue             File de tâches interactive
+--journal           Journal vérifié, recherche et export
+--compare-copies    Comparer deux copies locales
+--diagnostics       Recommandations et suivi des corrections
+--maintenance       Caches et recommandations
+--explorer          Recherche, aperçu et sélection multiple
+--settings          Configuration, import et export
+--search            Commandes, scripts, machines, fichiers et journal
+--health            Santé générale hors ligne
+--support-report    Export local du diagnostic anonymisé
+--recover-audit     Finaliser une écriture complète après interruption
+Accueil interactif  Ctrl+P ou F1 ouvre la palette de commandes
+
+--snapshot-test      Essai local chiffré sans trousseau
+--local-kit          Créer un kit de secours local protégé par phrase secrète
+--seal-file SOURCE DESTINATION    Convertir une copie sans effacer l’original
+--verify-local FICHIER.els        Contrôler une archive locale
+--open-local SOURCE.els SORTIE    Déchiffrer dans un nouveau fichier
+--open-local-kit SOURCE.els SORTIE    Déchiffrer à l’aide du kit local
