@@ -15,7 +15,7 @@ mod mac {
         started: (u64, u64),
         executable: String,
     }
-    pub(super) fn identify(pid: i32) -> R<Identity> {
+    fn read_identity(pid: i32) -> R<Identity> {
         require(
             pid > 1 && pid != std::process::id() as i32 && pid != unsafe { libc::getppid() },
             "Processus protégé",
@@ -49,11 +49,7 @@ mod mac {
             .trim_end_matches('\0')
             .to_owned();
         require(
-            executable.starts_with('/')
-                && !["/System/", "/usr/libexec/", "/sbin/", "/usr/sbin/"]
-                    .iter()
-                    .any(|s| executable.starts_with(s))
-                && safe(&executable) == executable,
+            executable.starts_with('/') && safe(&executable) == executable,
             "Exécutable protégé ou chemin non affichable",
         )?;
         Ok(Identity {
@@ -61,6 +57,123 @@ mod mac {
             started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
             executable,
         })
+    }
+    fn protected(path: &str) -> bool {
+        ["/System/", "/usr/libexec/", "/sbin/", "/usr/sbin/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+    }
+    pub(super) fn identify(pid: i32) -> R<Identity> {
+        let target = read_identity(pid)?;
+        require(!protected(&target.executable), "Exécutable protégé")?;
+        Ok(target)
+    }
+    fn target(f: &serde_json::Value) -> R<(i32, bool)> {
+        let detail = crate::state::text(&f["detail"]);
+        let network = f["title"] == "network";
+        require(
+            f["level"] == "WARNING" && (network || f["title"] == "processes"),
+            "Aucun processus associé",
+        )?;
+        let pid = detail
+            .split_whitespace()
+            .nth(usize::from(network))
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|n| *n > 1)
+            .ok_or_else(|| err("PID absent du rapport"))?;
+        Ok((pid, network))
+    }
+    fn verified(f: &serde_json::Value, at: &str) -> R<Identity> {
+        let (pid, network) = target(f)?;
+        let current = read_identity(pid)?;
+        let stamp = at
+            .parse::<jiff::Timestamp>()
+            .map_err(|_| err("Date du rapport invalide"))?;
+        require(
+            (current.started.0 as i128) * 1_000_000 + current.started.1 as i128
+                <= stamp.as_microsecond() as i128,
+            "PID réutilisé depuis le rapport. Relance le contrôle.",
+        )?;
+        let evidence = crate::state::text(&f["detail"]);
+        if network {
+            let live = run(
+                "/usr/sbin/lsof",
+                &["-nP", "-a", "-p", &pid.to_string(), "-iTCP", "-sTCP:LISTEN"],
+            )
+            .map_err(|_| err("Écoute terminée ou inaccessible."))?;
+            require(
+                live.lines()
+                    .skip(1)
+                    .any(|s| safe(s).split_whitespace().eq(evidence.split_whitespace())),
+                "L’écoute a changé. Relance le contrôle.",
+            )?;
+        } else {
+            require(
+                evidence.ends_with(&current.executable),
+                "Le chemin a changé. Relance le contrôle.",
+            )?;
+        }
+        Ok(current)
+    }
+    pub(crate) fn inspect(
+        f: &serde_json::Value,
+        at: &str,
+        token: &str,
+        confirm: &str,
+    ) -> R<serde_json::Value> {
+        let (pid, _) = target(f)?;
+        let current = verified(f, at)?;
+        let fingerprint = crate::state::digest(
+            format!("{pid}:{:?}:{}", current.started, current.executable).as_bytes(),
+        );
+        if token.is_empty() && confirm.is_empty() {
+            let fields = run(
+                "/bin/ps",
+                &[
+                    "-p",
+                    &pid.to_string(),
+                    "-o",
+                    "user=,ppid=,pcpu=,rss=,etime=",
+                ],
+            )?;
+            require(read_identity(pid)? == current, "Le processus a changé")?;
+            let locked = protected(&current.executable);
+            let note = if locked {
+                "\nProcessus système protégé · consultation uniquement."
+            } else {
+                ""
+            };
+            return Ok(
+                serde_json::json!({"text":format!("{}\nCompte · PID parent · CPU (%) · RAM (Kio) · Durée\n{}{note}",current.executable,safe(fields.trim())),"token":(!locked).then_some(fingerprint),"pid":pid}),
+            );
+        }
+        require(
+            identify(pid)? == current
+                && token == fingerprint
+                && confirm == format!("ARRÊTER {pid}"),
+            "Confirmation ou processus incorrect",
+        )?;
+        guard::unlock(&format!(
+            "Demander la fermeture de {} ({pid})",
+            current.executable
+        ))?;
+        audit::logged(
+            "process-term",
+            serde_json::json!({"origin":"interactive","pid":pid,"name":current.executable.rsplit('/').next()}),
+            || {
+                require(
+                    verified(f, at)? == current && identify(pid)? == current,
+                    "Le processus a changé",
+                )?;
+                if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            },
+        )?;
+        Ok(
+            serde_json::json!({"text":"SIGTERM envoyé. Relance l’analyse pour vérifier si l’écoute a cessé."}),
+        )
     }
     pub(super) fn terminate(row: &Process) -> R {
         let pid = i32::try_from(row.pid).map_err(|_| err("PID invalide"))?;
@@ -254,3 +367,6 @@ mod history_tests {
         assert!(h.report(30).unwrap().contains("RAM 1.0 Mio"));
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use mac::inspect;

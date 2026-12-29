@@ -82,7 +82,7 @@ pub(crate) const ACTIONS: &[(&str, &str)] = &[
     ("plugins", "Extensions"),
     ("recovery", "Récupération"),
     ("logs", "Journaux"),
-    ("memory", "Notes"),
+    ("memory", "Bloc-notes privé · GUI"),
     ("infra", "Infrastructure"),
     ("doctor", "Diagnostic"),
     ("metrics", "Performances"),
@@ -392,7 +392,7 @@ pub(crate) fn tool_actions() -> Menu {
     entries(&[
         ("1", "État du Mac"),
         ("2", "Fichiers locaux"),
-        ("3", "Notes locales"),
+        ("3", "Bloc-notes privé · GUI"),
         ("4", "Scripts locaux"),
         ("5", "Sécurité"),
         ("6", "Automatisations"),
@@ -420,7 +420,7 @@ fn tools() -> io::Result<()> {
             "11" => crate::processes::open(),
             "12" => crate::scheduler::menu(),
             "2" => crate::explorer::open(),
-            "3" => browse("notes"),
+            "3" => files::notes(),
             "4" => browse("scripts"),
             "5" => action("security"),
             "6" => browse("automations"),
@@ -605,7 +605,7 @@ pub fn backup_center() -> R {
         }
     }
 }
-fn backups(p: &Profile) -> R {
+pub(crate) fn backups(p: &Profile) -> R {
     header("SAUVEGARDES // AES-256-GCM");
     ui_line!("{} · {}", p.label, safe(text(&p.raw["folder"])));
     ui_line!("{}", vault::status(p)?);

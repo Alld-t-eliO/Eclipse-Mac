@@ -51,7 +51,7 @@ pub(crate) fn latest() -> R<Value> {
     state::json(&newest.ok_or_else(missing)?.1)
 }
 fn finding(id: &str, title: &str, level: &str, info: &str, fix: &str) -> Value {
-    json!({"id":id,"title":safe(title),"level":level,"detail":safe(info),"remediation":fix})
+    json!({"id":id,"title":safe(title),"level":level,"detail":safe(info.trim_end()),"remediation":fix})
 }
 pub fn scan(deep: bool) -> R<Value> {
     let mut findings = Vec::new();
@@ -151,7 +151,12 @@ pub fn scan(deep: bool) -> R<Value> {
         crate::work::progress(requested.len(), probes.len() + 3 - usize::from(!deep), name)?;
         requested.push(name);
         let id = format!("mac.{name}.enabled");
-        match run(exe, args) {
+        let result = if name == "docker" {
+            crate::inspection::docker_security()
+        } else {
+            run(exe, args)
+        };
+        match result {
             Err(_) => {
                 checks[name] = json!({"status":"unavailable"});
                 findings.push(finding(
@@ -165,9 +170,18 @@ pub fn scan(deep: bool) -> R<Value> {
             Ok(data) => {
                 checks[name] = json!({"status":"completed"});
                 if !expected.is_empty() {
-                    let level = if data.to_lowercase().contains(expected)
-                        && !data.to_lowercase().contains("disabled")
-                    {
+                    let normalized = data.to_lowercase();
+                    let positive = if name == "stealth" {
+                        matches!(
+                            normalized.trim().trim_end_matches('.'),
+                            "firewall stealth mode is on"
+                                | "firewall stealth mode is enabled"
+                                | "stealth mode enabled"
+                        )
+                    } else {
+                        normalized.contains(expected)
+                    };
+                    let level = if positive && !normalized.contains("disabled") {
                         "OK"
                     } else {
                         "WARNING"

@@ -118,6 +118,9 @@ pub fn width() -> usize {
     terminal::size().map(|x| usize::from(x.0)).unwrap_or(80)
 }
 pub fn header(title: &str) {
+    if crate::desktop::active() {
+        return crate::desktop::title(title);
+    }
     if crate::cockpit::shell::active() {
         crate::cockpit::shell::title(title);
         return;
@@ -177,6 +180,12 @@ pub fn header(title: &str) {
     );
 }
 pub fn show(menu: &Menu, panel: &[String]) {
+    if crate::desktop::active() {
+        for s in panel {
+            crate::desktop::line(s)
+        }
+        return;
+    }
     if crate::cockpit::supported() && !menu.is_empty() {
         for line in panel {
             ui_line!("  {}", muted(&safe(line)));
@@ -212,6 +221,9 @@ pub fn show(menu: &Menu, panel: &[String]) {
 // Keep the report printed above the menu visible. An inline buffer avoids
 // terminal cursor-position queries, including over SSH and pseudo-terminals.
 pub fn choose(menu: &Menu) -> io::Result<String> {
+    if crate::desktop::active() {
+        return crate::desktop::input("menu", "", menu);
+    }
     if menu.is_empty()
         || !io::stdin().is_terminal()
         || !io::stdout().is_terminal()
@@ -316,6 +328,9 @@ pub fn select(menu: &Menu) -> io::Result<String> {
     choose(menu)
 }
 pub fn pause() -> io::Result<()> {
+    if crate::desktop::active() {
+        return crate::desktop::input("pause", "", &[]).map(drop);
+    }
     match crate::ask("Entrée") {
         Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
         result => result.map(drop),

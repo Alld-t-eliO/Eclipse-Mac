@@ -243,7 +243,7 @@ pub fn open() -> R {
             crossterm::event::read()?;
             auto = false;
         }
-        let menu = entries(&[
+        let mut menu = entries(&[
             ("a", "Actualisation automatique · 30 s"),
             (
                 "r",
@@ -257,6 +257,9 @@ pub fn open() -> R {
             ("z", "Changer la fenêtre · 30 / 120 relevés"),
             ("0", "Retour"),
         ]);
+        if crate::desktop::active() {
+            menu.retain(|(k, _)| k != "a");
+        }
         match select(&menu)?.as_str() {
             "0" => return Ok(()),
             "r" => measure(current)?,

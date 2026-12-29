@@ -9,12 +9,15 @@ mod bundled;
 mod cockpit;
 mod comparison;
 mod dashboard;
+mod desktop;
 mod doctor;
+mod execution;
 mod explorer;
 mod files;
 mod fleet;
 mod guard;
 mod health;
+mod inspection;
 mod journal;
 mod live;
 mod local;
@@ -30,6 +33,7 @@ mod script_run;
 mod search;
 mod security;
 mod sftp;
+mod signature;
 mod ssh;
 mod state;
 mod support;
@@ -45,6 +49,9 @@ const LIMIT: u64 = 1024 * 1024;
 type Result<T> = io::Result<T>;
 
 fn ask(text: &str) -> Result<String> {
+    if desktop::active() {
+        return desktop::input("input", text, &[]);
+    }
     if cockpit::shell::active() {
         return cockpit::shell::input(text);
     }
@@ -69,6 +76,17 @@ fn show_pages(text: &str) -> Result<()> {
     display_pages(text, false)
 }
 fn display_pages(text: &str, review: bool) -> Result<()> {
+    if desktop::active() {
+        desktop::line(text);
+        return if review {
+            support::require(
+                desktop::input("review", "Confirmer après lecture", &[])?.is_empty(),
+                "Annulé",
+            )
+        } else {
+            term::pause()
+        };
+    }
     let finish = || {
         if review {
             support::require(
@@ -121,10 +139,33 @@ fn main() -> Result<()> {
             _ => {}
         }
     }
+    #[cfg(target_os = "macos")]
+    if args.is_empty() || args == ["--gui"] {
+        use std::io::IsTerminal;
+        let home = state::home();
+        let app = home.join("Applications/Eclipse.app");
+        let installed = home.join(".local/share/eclipse-native/bin/eclipse");
+        let automatic = io::stdin().is_terminal()
+            && io::stdout().is_terminal()
+            && std::env::var_os("ECLIPSE_LINE_INPUT").is_none()
+            && std::env::current_exe().is_ok_and(|p| p == installed)
+            && app.join("Contents/MacOS/Eclipse").is_file();
+        if automatic || args == ["--gui"] {
+            return support::require(
+                std::process::Command::new("/usr/bin/open")
+                    .arg(app)
+                    .status()?
+                    .success(),
+                "Ouverture impossible. Utilise eclipse --tui.",
+            );
+        }
+    }
     let words: Vec<_> = args.iter().map(String::as_str).collect();
     let _session = if matches!(
         words.as_slice(),
         ["--health"
+            | "--infrastructure"
+            | "--protection"
             | "--settings"
             | "--search"
             | "--explorer"
@@ -227,7 +268,19 @@ fn main() -> Result<()> {
             println!("{}", doctor::report());
             return Ok(());
         }
+        ["--protect-results"] => return execution::protect_legacy(),
         ["--recover-audit"] => return audit::recover(),
+        ["--tui"] => return admin::today(),
+        ["--desktop", op] => return desktop::run(op, None),
+        ["--desktop", op, tag] => return desktop::run(op, Some(tag)),
+        ["--desktop-console", op, tag] => return desktop::console(op, tag),
+        ["--inspect", rest @ ..] => return inspection::dispatch(rest),
+        ["--signature"] => return signature::overview(),
+        ["--signature-theme", theme] => {
+            return preferences::change(|s| s.theme = theme.to_string())
+        }
+        ["--infrastructure"] => return admin::action("infra"),
+        ["--protection"] => return admin::action("security"),
         ["--health"] => return health::open(),
         ["--support-report"] => return health::export_current(),
         ["--settings"] => return preferences::open(),

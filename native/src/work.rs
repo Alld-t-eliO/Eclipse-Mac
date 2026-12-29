@@ -30,6 +30,9 @@ pub fn check() -> R {
 }
 pub fn progress(done: usize, total: usize, label: &str) -> R {
     check()?;
+    if crate::desktop::active() {
+        crate::desktop::live(&format!("{done} / {total} · {}", crate::term::safe(label)));
+    }
     ACTIVE.with(|a| {
         if let Some(s) = a.borrow().as_ref() {
             *s.stage.lock().unwrap() = (

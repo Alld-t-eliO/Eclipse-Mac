@@ -1,14 +1,105 @@
 import AppKit
 import SwiftUI
 
+let fixtureHome = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME"]!)
+
 @main struct Check {
   @MainActor static func main() throws {
+    let home = ProcessInfo.processInfo.environment["HOME"] ?? ""
+    precondition(
+      home.hasPrefix("/private/tmp/eclipse-") && LocalProfile.file.path.hasPrefix(home + "/"))
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     app.finishLaunching()
+    if CommandLine.arguments.last == "--run-fixture" {
+      let dialog = Dialogue()
+      func wait(_ kind: String) {
+        let until = Date().addingTimeInterval(12)
+        while Date() < until && dialog.frame?.kind != kind {
+          RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        precondition(
+          dialog.frame?.kind == kind,
+          "Wanted \(kind) got \(dialog.frame?.kind ?? "nil") \(dialog.frame?.prompt ?? "nil")")
+      }
+      dialog.start(WorkspaceAction(.automations))
+      wait("menu")
+      precondition(dialog.frame?.choices.first?.label.hasPrefix("execution-fixture · ") == true)
+      dialog.answer("1")
+      wait("input")
+      dialog.answer("execution-fixture")
+      wait("input")
+      dialog.answer("run")
+      wait("done")
+      let report = dialog.frame?.receipt ?? ""
+      precondition(report.contains("CPU") && report.contains("Réussi"))
+      let snapshot = try Backend.read()
+      guard let row = snapshot.activity.items.first else { fatalError("Événement absent") }
+      precondition(row.category == "Automatisation" && row.status == "OK")
+      precondition(row.output == nil && report.contains("sortie non enregistrée"))
+      precondition(row.context?.contains(where: { $0.contains("Trousseau") }) == true)
+      print(
+        "Automatisation · aucun accès au Trousseau personnel avec HOME isolé, alerte visible OK")
+      return
+    }
+    let testHome = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+      .appendingPathComponent("eclipse-check-" + UUID().uuidString)
+    try FileManager.default.createDirectory(
+      at: testHome, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: testHome) }
+    try Data(
+      #"[{"name":"execution-fixture","command":["status"],"enabled":true,"every":"hour"}]"#.utf8
+    ).write(to: testHome.appendingPathComponent("jobs.json"))
+    let child = Process()
+    child.executableURL = Bundle.main.executableURL
+    child.arguments = ["--run-fixture"]
+    child.environment = [
+      "HOME": testHome.path, "CFFIXED_USER_HOME": testHome.path,
+      "ECLIPSE_AUTOMATION_HOME": testHome.path, "PATH": "/usr/bin:/bin",
+      "USER": "test",
+    ]
+    try child.run()
+    child.waitUntilExit()
+    precondition(child.terminationStatus == 0)
     try verifyProfile()
     try verifyNotes()
+    try verifyVaultProtection()
     let store = Store()
+    let event = Record(
+      title: "infra-list-begin", detail: "", status: "Début", tone: "", context: ["Profil · demo"])
+    precondition(event.category == "Docker" && event.summaryLine.contains("demo"))
+    let alert = Record(
+      title: "network", detail: "Vérifier", status: "WARNING", tone: "warning",
+      finding: "mac.network.enabled.1",
+      evidence: "sample 42 test 3u IPv4 0x0 0t0 TCP *:8080 (LISTEN)")
+    precondition(
+      alert.processAlert && alert.summaryLine.contains("8080")
+        && alert.summaryLine.contains("PID 42"))
+    let target = DockerHost(
+      name: "demo",
+      server: Record(
+        title: "demo", detail: "", status: "", tone: "", revision: "test", role: "monitor"))
+    precondition(
+      !target.permitted && target.args("list") == ["docker", "demo", "test", "list", "", ""])
+    let sample = Record(
+      title: "script", detail: "", status: "OK", tone: "ok", output: "fixture",
+      context: ["Nom · essai"])
+    precondition(sample.category == "Scripts" && sample.displayTitle == "Script · essai")
+    let runDialog = Dialogue()
+    runDialog.receive(
+      ScreenFrame(kind: "running", title: "essai", prompt: "travail", lines: [], choices: []))
+    runDialog.answer("ignored")
+    precondition(runDialog.frame?.running == true)
+    let receipt = ScreenFrame(
+      kind: "done", title: "essai", prompt: "", lines: [], choices: [],
+      receipt: "Essai · code de sortie 0\nSortie vérifiée")
+    runDialog.receive(receipt)
+    precondition(runDialog.frame?.receipt == receipt.receipt)
+    let rendered = NSHostingView(
+      rootView: FormStep(dialog: runDialog, frame: receipt).preferredColorScheme(.dark))
+    rendered.frame = NSRect(x: 0, y: 0, width: 600, height: 300)
+    rendered.layoutSubtreeIfNeeded()
+    precondition(rendered.fittingSize.height > 50)
     let data = try Backend.read()
     store.samples = data.history + [data.metrics]
     store.snapshot = data

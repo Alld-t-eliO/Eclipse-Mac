@@ -88,7 +88,7 @@ fn command(file: &str, root: &Path, imported: bool) -> R<Command> {
     }
     match program {
         "/usr/bin/python3" => {
-            c.arg("-I");
+            c.arg("-I").arg("-u");
         }
         "/bin/zsh" => {
             c.arg("-f");
@@ -131,7 +131,18 @@ fn command(file: &str, root: &Path, imported: bool) -> R<Command> {
     Ok(c)
 }
 
-pub fn execute(file: &str, body: &[u8], args: &[String], imported: bool, trial: bool) -> R<String> {
+#[cfg(test)]
+fn execute(file: &str, body: &[u8], args: &[String], imported: bool, trial: bool) -> R<String> {
+    execute_traced(file, body, args, imported, trial, None)
+}
+pub fn execute_traced(
+    file: &str,
+    body: &[u8],
+    args: &[String],
+    imported: bool,
+    trial: bool,
+    trace: Option<&mut crate::execution::Trace>,
+) -> R<String> {
     require(
         Path::new(file).file_name() == Some(file.as_ref()) && !file.starts_with('-'),
         "Nom de script invalide",
@@ -158,7 +169,23 @@ pub fn execute(file: &str, body: &[u8], args: &[String], imported: bool, trial: 
     if trial {
         cmd.arg("--dry-run");
     }
-    let result = capture(cmd, &[], 300);
+    let result = if let Some(trace) = trace {
+        // Merge diagnostics into the same bounded pipe, preserving write order.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::dup2(libc::STDOUT_FILENO, libc::STDERR_FILENO) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut code = None;
+        let result = stream_status(cmd, &[], 300, |chunk| trace.push(chunk), &mut code);
+        trace.code = code;
+        result.map(|_| String::from_utf8_lossy(&trace.bytes).into_owned())
+    } else {
+        capture(cmd, &[], 300)
+    };
     temp.close()?;
     result
 }
@@ -268,5 +295,25 @@ echo "$*"
         assert_ne!(first, second);
         assert!(!Path::new(first).exists() && !Path::new(second).exists());
         assert!(execute("../test.sh", body, &args, true, true).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn captures_exit_and_diagnostics_without_altering_sandbox() {
+    for code in [0, 7] {
+        let mut trace = crate::execution::Trace::default();
+        let body = format!("echo first; echo diagnostic >&2; exit {code}");
+        let result = execute_traced(
+            "demo.sh",
+            body.as_bytes(),
+            &[],
+            cfg!(target_os = "macos"),
+            false,
+            Some(&mut trace),
+        );
+        assert_eq!(trace.code, Some(code));
+        assert_eq!(trace.bytes, b"first\ndiagnostic\n");
+        assert_eq!(result.is_ok(), code == 0);
     }
 }

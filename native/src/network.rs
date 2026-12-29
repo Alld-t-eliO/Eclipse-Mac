@@ -82,7 +82,7 @@ fn allowed(role: &str, op: &str) -> bool {
     match op {
         "probe" | "volumes" | "inventory" => true,
         "ssh" | "sftp" | "browse" | "ls" | "get" | "put" => role == "admin",
-        "list" | "stats" | "logs" | "start" | "stop" | "restart" => {
+        "list" | "stats" | "top" | "logs" | "start" | "stop" | "restart" => {
             matches!(role, "operator" | "admin")
         }
         "backup" => matches!(role, "backup" | "operator" | "admin"),
@@ -154,7 +154,7 @@ pub fn request(p: &Profile, op: &str, a: &[&str]) -> R<String> {
     let role = p.raw["role"].as_str().unwrap_or("monitor");
     require(allowed(role, op), "Action interdite pour ce rôle")?;
     let mut label = format!("{} · {op}", p.name);
-    if matches!(op, "stats" | "logs" | "start" | "stop" | "restart") {
+    if matches!(op, "stats" | "top" | "logs" | "start" | "stop" | "restart") {
         require(
             a.len() == 2 && crate::remote::id(a[0]),
             "Valeur incorrecte · conteneur",
@@ -162,7 +162,7 @@ pub fn request(p: &Profile, op: &str, a: &[&str]) -> R<String> {
         let short = &a[0][..12];
         label.push_str(&format!(" {short}"));
         require(
-            matches!(op, "stats" | "logs") || a[1] == format!("{op} {} {short}", p.name),
+            matches!(op, "stats" | "top" | "logs") || a[1] == format!("{op} {} {short}", p.name),
             "Valeur incorrecte · confirmation",
         )?;
     }
@@ -176,14 +176,14 @@ pub fn request(p: &Profile, op: &str, a: &[&str]) -> R<String> {
     };
     if !(matches!(
         op,
-        "probe" | "inventory" | "volumes" | "list" | "ls" | "browse" | "stats"
+        "probe" | "inventory" | "volumes" | "list" | "ls" | "browse" | "stats" | "top"
     ) || (op == "backup" && role == "backup"))
     {
         guard::unlock(&label)?;
     }
     audit::logged(
         &format!("infra-{op}"),
-        json!({"profile":p.name,"revision":p.tag}),
+        json!({"profile":p.name,"revision":p.tag,"container":a.first().filter(|v| crate::remote::id(v)).map(|v| &v[..12])}),
         || {
             current(p)?;
             match (op, a) {
@@ -227,7 +227,7 @@ pub fn request(p: &Profile, op: &str, a: &[&str]) -> R<String> {
                     &[],
                     if op == "probe" { 14 } else { 40 },
                 ),
-                ("stats" | "logs" | "start" | "stop" | "restart", [cid, _]) => {
+                ("stats" | "top" | "logs" | "start" | "stop" | "restart", [cid, _]) => {
                     capture(command(p, op, cid)?, &[], 40)
                 }
                 _ => Err(err("Valeur incorrecte · opération")),
@@ -483,7 +483,23 @@ pub fn edit(op: &str, p: Option<&Profile>) -> R {
             } else {
                 get(&row, key).to_owned()
             };
-            let input = ask(&format!("{key} [{}] · '-' pour effacer", safe(&old)))?;
+            let label = if crate::desktop::active() {
+                match key {
+                    "name" => "Nom du profil",
+                    "host" => "Adresse du serveur",
+                    "user" => "Utilisateur SSH",
+                    "port" => "Port SSH",
+                    "identity" => "Chemin de la clé SSH",
+                    "kind" => "Type (linux ou nas)",
+                    "folder" => "Dossier de sauvegarde distant",
+                    "role" => "Rôle (monitor, backup, operator ou admin)",
+                    "tls" => "Domaine TLS facultatif",
+                    _ => key,
+                }
+            } else {
+                key
+            };
+            let input = ask(&format!("{label} [{}] · '-' pour effacer", safe(&old)))?;
             let val = if input.is_empty() {
                 old
             } else if input == "-" {

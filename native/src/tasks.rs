@@ -123,10 +123,14 @@ pub fn script(name: &str, args: &[String], run_it: bool) -> R<String> {
                 "Script changé depuis l’aperçu",
             )?;
         }
-        audit::logged(
+        let mode = if test { "Simulation" } else { "Exécution" };
+        crate::execution::run(
             "script",
-            json!({"origin":"interactive","name":name,"sha256":state::digest(&body),"preview":test}),
-            || crate::script_run::execute(&file, &body, args, imported, test),
+            &format!("{mode} · {name}"),
+            json!({"origin":"interactive","name":name,"sha256":state::digest(&body),"preview":test,"mode":mode}),
+            |trace| {
+                crate::script_run::execute_traced(&file, &body, args, imported, test, Some(trace))
+            },
         )
     };
     if (dry || preview.contains("dry-run-required: true")) && !explicit_trial {
@@ -196,8 +200,27 @@ pub fn scripts_menu() -> R {
         } else {
             serde_json::from_str(&input)?
         };
-        let run = ask("r exécuter après aperçu · Entrée pour consulter")? == "r";
-        page(&script(name, &args, run)?)?;
+        if crate::desktop::active() {
+            match select(&entries(&[
+                ("r", "Exécuter après lecture et confirmation"),
+                ("v", "Afficher le code sans exécuter"),
+                ("0", "Annuler"),
+            ]))?
+            .as_str()
+            {
+                "r" => {
+                    script(name, &args, true)?;
+                }
+                "v" => {
+                    crate::desktop::note("Aperçu uniquement · aucune exécution");
+                    crate::desktop::line(&script(name, &args, false)?);
+                }
+                _ => crate::desktop::note("Aucune exécution"),
+            }
+        } else {
+            let run = ask("r exécuter après aperçu · Entrée pour consulter")? == "r";
+            page(&script(name, &args, run)?)?;
+        }
     }
     Ok(())
 }
@@ -283,7 +306,7 @@ fn scheduled(v: &Value) -> R<String> {
             }
         }
         ["security", "scan"] | ["security", "scan", "--json"] => {
-            Ok(crate::security::scan(false)?.to_string())
+            Ok(crate::security::summary(&crate::security::scan(false)?))
         }
         ["status"] => crate::local::measure(),
         ["restore-test"] => crate::vault::restore_test(),
@@ -294,7 +317,9 @@ fn scheduled(v: &Value) -> R<String> {
                 .ok_or_else(|| err("Profil de sauvegarde modifié"))?;
             crate::vault::check_latest(&p)
         }
-        ["scripts", "run", n, "--dry-run"] => script(n, &[], false),
+        ["scripts", "run", n, "--dry-run"] => {
+            script(n, &[], false).map(|_| format!("Aperçu de {n} vérifié · aucun script exécuté."))
+        }
         _ => Err(err("Tâche non approuvée ou interactive")),
     }
 }
@@ -392,6 +417,28 @@ pub fn preview_due() -> R<String> {
 pub fn run_jobs(name: Option<&str>) -> R<String> {
     execute(name, false)
 }
+fn job_details(v: &Value, manual: bool) -> Value {
+    let cmd = &v["command"];
+    let (action, profile) = match text(&cmd[0]) {
+        "infra" => (
+            match text(&cmd[1]) {
+                "status" => "Relevé distant",
+                "volumes" => "Volumes",
+                "containers" => "Conteneurs",
+                "backup" => "Sauvegarde distante",
+                _ => "Opération non reconnue",
+            },
+            cmd[2].as_str(),
+        ),
+        "verify-backup" => ("Vérification de sauvegarde", cmd[1].as_str()),
+        "restore-test" => ("Essai de restauration", None),
+        "status" => ("Relevé système du Mac", None),
+        "security" => ("Analyse de sécurité", None),
+        "scripts" => ("Aperçu sans exécution", None),
+        _ => ("Commande non reconnue", None),
+    };
+    json!({"job":text(&v["name"]),"action":action,"profile":profile.filter(|s|valid(s)),"origin":if manual{"interactive"}else{"scheduler"},"mode":if manual{"Manuel"}else{"Planifié"}})
+}
 fn execute(name: Option<&str>, preview: bool) -> R<String> {
     let file = jobs();
     let _guard = if preview { None } else { Some(lock(&file)?) };
@@ -409,7 +456,13 @@ fn execute(name: Option<&str>, preview: bool) -> R<String> {
             continue;
         }
         let label = text(&v["name"]).to_owned();
+        let mut details = job_details(v, name.is_some() || crate::desktop::active());
         if let Some(reason) = condition(v, parent_ok)? {
+            if !preview {
+                details["reason"] = json!(reason);
+                audit::record("job-skipped", false, details)?;
+                crate::desktop::receipt(&format!("{label} · en attente · {reason}"));
+            }
             lines.push(format!("{label} · en attente · {reason}"));
             continue;
         }
@@ -418,7 +471,8 @@ fn execute(name: Option<&str>, preview: bool) -> R<String> {
             lines.push(label);
             continue;
         }
-        let result = audit::logged("job", json!({"job":label}), || scheduled(v));
+        let title = format!("{} · {}", label, text(&details["action"]));
+        let result = crate::execution::run("job", &title, details, |_| scheduled(v));
         success[i] = result.is_ok();
         errors |= result.is_err();
         outcome(v, success[i], &now());
@@ -441,6 +495,19 @@ fn execute(name: Option<&str>, preview: bool) -> R<String> {
 fn belongs(v: &Value, p: &Profile) -> bool {
     let cmd = &v["command"];
     (cmd[0] == "infra" && cmd[2] == p.name) || (cmd[0] == "verify-backup" && cmd[1] == p.name)
+}
+fn show_jobs(name: Option<&str>) -> R {
+    let output = run_jobs(name)?;
+    if crate::desktop::active() {
+        if output.is_empty() {
+            crate::desktop::note("Aucune tâche à exécuter");
+        } else {
+            crate::desktop::line(&output);
+        }
+        Ok(())
+    } else {
+        page(&output)
+    }
 }
 pub fn automations(profile: Option<&Profile>) -> R {
     let file = jobs();
@@ -481,7 +548,7 @@ pub fn automations(profile: Option<&Profile>) -> R {
     }
     if k == "r" {
         confirm("RUN DUE")?;
-        return page(&run_jobs(None)?);
+        return show_jobs(None);
     }
     if k == "a" {
         let name = ask("Nom unique de la tâche")?;
@@ -536,7 +603,7 @@ pub fn automations(profile: Option<&Profile>) -> R {
         let n = text(&v["name"]).to_owned();
         confirm(&n)?;
         match ask("run (lancer), on, off, rules (conditions), remove (supprimer)")?.as_str() {
-            "run" => return page(&run_jobs(Some(&n))?),
+            "run" => return show_jobs(Some(&n)),
             "rules" => {
                 ui_line!(
                     "Prérequis actuel {} · minimum {} Mio",

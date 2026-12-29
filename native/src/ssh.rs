@@ -182,13 +182,15 @@ pub fn transport(fields: &[String]) -> io::Result<Vec<String>> {
             "docker ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.Status}}|{{.Image}}'"
                 .to_owned(),
         ),
-        "stats" | "logs" | "start" | "stop" | "restart"
+        "stats" | "top" | "logs" | "start" | "stop" | "restart"
             if cid.len() == 64 && cid.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')) =>
         {
             Some(if op == "stats" {
-                let health="docker inspect --type container --format 'État {{.State.Status}} · santé {{if .State.Health}}{{.State.Health.Status}}{{else}}non configurée{{end}}' ";
+                let health="docker inspect --type container --format 'État {{.State.Status}} · ports {{json .NetworkSettings.Ports}} · santé {{if .State.Health}}{{.State.Health.Status}}{{else}}non configurée{{end}}' ";
                 let stats="docker stats --no-stream --format 'CPU {{.CPUPerc}} · RAM {{.MemUsage}} ({{.MemPerc}}) · réseau {{.NetIO}} · disque {{.BlockIO}} · PID {{.PIDs}}' ";
                 format!("{health}{cid} && {stats}{cid}")
+            } else if op == "top" {
+                format!("docker top {cid} -eo pid,ppid,pcpu,rss,comm")
             } else if op == "logs" {
                 format!("docker logs --tail 80 {cid} 2>&1")
             } else {
@@ -222,6 +224,20 @@ mod tests {
             assert!(cmd.contains(part));
         }
         fields[5].push('x');
+        assert!(transport(&fields).is_err());
+    }
+    #[test]
+    fn docker_top() {
+        let mut fields = ["top", "demo", "user", "22", "", ""].map(String::from);
+        fields[5] = "a".repeat(64);
+        let plan = transport(&fields).unwrap();
+        let cmd = plan.last().unwrap();
+        assert!(
+            cmd.contains("name=rootless")
+                && cmd.contains("docker top")
+                && cmd.ends_with("pid,ppid,pcpu,rss,comm")
+        );
+        fields[5] = "bad".into();
         assert!(transport(&fields).is_err());
     }
     #[test]

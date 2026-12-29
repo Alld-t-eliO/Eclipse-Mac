@@ -122,7 +122,7 @@ pub struct Profile {
     pub label: String,
     pub state: String,
     pub raw: Value,
-    sample: [Option<f64>; 3],
+    pub(crate) sample: [Option<f64>; 3],
     stale: bool,
     failed: bool,
 }
@@ -381,12 +381,11 @@ mod tests {
 
 pub fn records(kind: &str) -> io::Result<Vec<String>> {
     let mut lines = Vec::new();
-    if kind == "logs" || kind == "notes" {
-        let path = if kind == "logs" {
-            home().join(".local/state/eclipse/audit.jsonl")
-        } else {
-            location("ECLIPSE_MEMORY_PATH", app().join("memory.jsonl"))
-        };
+    if kind == "notes" {
+        return Ok(lines);
+    }
+    if kind == "logs" {
+        let path = home().join(".local/state/eclipse/audit.jsonl");
         if !path.exists() {
             return Ok(lines);
         }
@@ -398,21 +397,12 @@ pub fn records(kind: &str) -> io::Result<Vec<String>> {
             .take(200)
         {
             let v = parse(row)?;
-            let info = if kind == "logs" {
-                format!(
-                    "{} · {} · {}",
-                    text(&v["timestamp"]),
-                    text(&v["event"]),
-                    if v["success"] == true { "ok" } else { "échec" }
-                )
-            } else {
-                format!(
-                    "{} · {} · {}",
-                    text(&v["created_at"]),
-                    text(&v["project"]),
-                    text(&v["text"])
-                )
-            };
+            let info = format!(
+                "{} · {} · {}",
+                text(&v["timestamp"]),
+                text(&v["event"]),
+                if v["success"] == true { "ok" } else { "échec" }
+            );
             lines.push(safe(&info));
         }
     } else if kind == "scripts" || kind == "automations" {

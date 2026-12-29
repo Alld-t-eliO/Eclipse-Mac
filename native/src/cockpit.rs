@@ -1,6 +1,8 @@
 //! Interactive home. Keep the line interface for pipes and basic terminals.
 mod categories;
 mod design;
+#[cfg(test)]
+mod preview;
 pub(crate) mod shell;
 use crate::{
     dashboard, notices,

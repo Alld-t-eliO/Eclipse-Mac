@@ -4,6 +4,8 @@ import SwiftUI
 struct Record: Decodable {
   let title, detail, status, tone: String
   var revision: String? = nil, role: String? = nil, port: Int? = nil, metrics: [Double?]? = nil
+  var output: String? = nil
+  var context: [String]? = nil, finding: String? = nil, evidence: String? = nil
   var label: String {
     switch title {
     case "preferences-change": return "Préférences modifiées"

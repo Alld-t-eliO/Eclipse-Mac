@@ -12,15 +12,17 @@ enum Page: Int, CaseIterable, Identifiable {
   var icon: String {
     [
       "square.grid.2x2", "desktopcomputer", "server.rack", "shippingbox", "externaldrive",
-      "checkmark.shield", "clock.arrow.circlepath", "square.grid.3x3", "slider.horizontal.3", "lock.doc",
+      "checkmark.shield", "clock.arrow.circlepath", "square.grid.3x3", "slider.horizontal.3",
+      "lock.doc",
     ][rawValue]
   }
   var hint: String {
     [
       "État de tes appareils et services", "Estimations du moteur Eclipse",
-      "Profils SSH et derniers relevés enregistrés", "Conteneurs du moteur local",
+      "Profils SSH et derniers relevés enregistrés",
+      "Choisis un appareil pour consulter ses conteneurs",
       "Copies de récupération présentes sur ce Mac", "Résultats du dernier rapport enregistré",
-      "Journal vérifié · 80 événements au maximum",
+      "Journal vérifié · 500 derniers événements",
       "Fichiers, automatisations et consoles intégrées",
       "Personnalisation et préférences", "Notes privées sur ce Mac",
     ][rawValue]
@@ -125,7 +127,8 @@ struct Dashboard: View {
   }
   var recent: some View {
     Panel("Activité récente", .activity) {
-      Rows(data: data.activity, icon: "clock.arrow.circlepath", empty: "Aucun événement", limit: 3)
+      InspectorRows(
+        items: Array(data.activity.items.prefix(3)), error: data.activity.error, date: nil)
     }
   }
   var docker: some View {
@@ -134,7 +137,9 @@ struct Dashboard: View {
         Rows(data: data.docker, icon: "shippingbox", empty: "Aucun conteneur local")
       } else {
         let count = data.docker.items.count
-        let active = data.docker.items.filter { $0.status == "running" }.count
+        let active = data.docker.items.filter {
+          $0.status.hasPrefix("Up") && !$0.status.contains("Paused")
+        }.count
         HStack(alignment: .firstTextBaseline) {
           Text("\(active)").font(.system(size: 26, weight: .semibold))
           Text("/ \(count) actifs").secondary()
@@ -251,9 +256,8 @@ struct Options: View {
 struct Pages: View {
   @EnvironmentObject var store: Store
   let data: Snapshot, width: CGFloat
-  @LocalState var query = ""
   var body: some View {
-    if store.page != .servers { actions }
+    if ![.servers, .activity, .security].contains(store.page) { actions }
     switch store.page {
     case .home: Dashboard(data: data, width: width)
     case .system:
@@ -270,41 +274,20 @@ struct Pages: View {
     case .servers:
       ServerList(data: data.servers)
     case .docker:
-      Panel("Conteneurs locaux") {
-        Rows(data: data.docker, icon: "shippingbox", empty: "Aucun conteneur local")
-      }
-      if !data.servers.items.isEmpty {
-        Button {
-          store.page = .servers
-        } label: {
-          Label("Gérer Docker sur un serveur", systemImage: "server.rack")
-        }
-      }
+      DockerPage(snapshot: data)
     case .backups:
       Panel("Copies locales") {
         Rows(data: data.copies, icon: "externaldrive", empty: "Aucune copie de récupération")
         Text("La présence d’une copie ne garantit pas sa restauration.").secondary()
       }
     case .security:
-      Panel(data.security.at.map(Record.dateLabel) ?? "Rapport de sécurité") {
-        Rows(data: data.security, icon: "shield", empty: "Aucun contrôle dans le rapport")
-      }
+      InspectionList(group: data.security, security: true)
     case .activity:
-      Panel("Événements") {
-        Field(placeholder: "Filtrer le journal", query: $query)
-        let filtered = data.activity.items.filter {
-          query.isEmpty
-            || [$0.label, $0.title, $0.status, $0.detail].joined(separator: " ")
-              .localizedCaseInsensitiveContains(query)
-        }
-        Rows(
-          data: GroupData(items: filtered, error: data.activity.error, at: nil, alerts: nil),
-          icon: "clock", empty: "Aucun événement correspondant")
-      }
+      InspectionList(group: data.activity, security: false)
     case .settings: Options(settings: data.settings)
     case .terminal, .notebooks: EmptyView()
     }
-    if store.page == .servers { actions }
+    if [.servers, .activity, .security].contains(store.page) { actions }
   }
   @ViewBuilder private var actions: some View {
     if !store.page.tools.isEmpty {

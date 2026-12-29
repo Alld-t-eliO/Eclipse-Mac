@@ -448,14 +448,16 @@ fn active_ram(vm: &str, total: u64) -> Option<f64> {
     let v = used.checked_mul(bytes)? as f64 * 100.0 / total as f64;
     (0.0..=100.0).contains(&v).then_some(v)
 }
-fn metrics_report(
-    vm: &str,
-    mem: &str,
-    cores: &str,
-    disk: &str,
-    record: bool,
-) -> io::Result<String> {
-    let cfg = crate::vault::policy()?;
+pub(crate) fn desktop_metrics() -> [Option<f64>; 3] {
+    let mem = one("/usr/sbin/sysctl", &["-n", "hw.memsize"]);
+    let cores = one("/usr/sbin/sysctl", &["-n", "hw.logicalcpu"]);
+    let vm = run("/usr/bin/vm_stat", &[]).unwrap_or_default();
+    let disk =
+        run("/bin/df", &["-Pk", &crate::state::home().to_string_lossy()]).unwrap_or_default();
+    estimates(&vm, &mem, &cores, &disk)
+}
+
+fn estimates(vm: &str, mem: &str, cores: &str, disk: &str) -> [Option<f64>; 3] {
     let cpu = cores.parse::<u32>().ok().filter(|x| *x > 0).and_then(|n| {
         let raw = run("/bin/ps", &["-axo", "pcpu="]).ok()?;
         let data = raw
@@ -476,6 +478,18 @@ fn metrics_report(
         .and_then(|l| l.split_whitespace().nth(4))
         .and_then(|s| s.strip_suffix('%'))
         .and_then(|s| s.parse::<f64>().ok());
+    [cpu, ram, disk]
+}
+
+fn metrics_report(
+    vm: &str,
+    mem: &str,
+    cores: &str,
+    disk: &str,
+    record: bool,
+) -> io::Result<String> {
+    let cfg = crate::vault::policy()?;
+    let [cpu, ram, disk] = estimates(vm, mem, cores, disk);
     if record {
         crate::dashboard::sample(
             "mac",

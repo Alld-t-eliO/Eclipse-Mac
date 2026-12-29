@@ -90,6 +90,7 @@ mod tests {
             summary: "Démo · échec".into(),
             success: Some(true),
             user_action: false,
+            ..Default::default()
         };
         assert!(!matches(&e, "", Some(false)));
         assert!(matches(&e, "démo", Some(true)));

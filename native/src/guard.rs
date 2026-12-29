@@ -47,6 +47,15 @@ fn auth(label: &str) -> R {
 }
 #[cfg(target_os = "macos")]
 fn stored(create: bool, account: &str) -> R<Zeroizing<Vec<u8>>> {
+    stored_item(create, account, None, false)
+}
+#[cfg(target_os = "macos")]
+fn stored_item(
+    create: bool,
+    account: &str,
+    seed: Option<&[u8]>,
+    background: bool,
+) -> R<Zeroizing<Vec<u8>>> {
     use core_foundation::{
         base::TCFType,
         data::CFData,
@@ -67,7 +76,12 @@ fn stored(create: bool, account: &str) -> R<Zeroizing<Vec<u8>>> {
         Ok(k) => Zeroizing::new(k),
         Err(e) if e.code() == -25300 && create => {
             let mut buf = Zeroizing::new(vec![0u8; 32]);
-            openssl::rand::rand_bytes(&mut buf)?;
+            if let Some(seed) = seed {
+                require(seed.len() == 32, "Clé historique incorrecte")?;
+                buf.copy_from_slice(seed);
+            } else {
+                openssl::rand::rand_bytes(&mut buf)?;
+            }
             // Add only. A concurrent creator must never replace a key.
             unsafe {
                 let s = |x| CFString::wrap_under_get_rule(x);
@@ -77,7 +91,7 @@ fn stored(create: bool, account: &str) -> R<Zeroizing<Vec<u8>>> {
                     (s(kSecAttrService), CFString::new(service).as_CFType()),
                     (
                         s(kSecAttrAccessible),
-                        s(kSecAttrAccessibleWhenUnlockedThisDeviceOnly).as_CFType(),
+                        s(if background {security_framework_sys::access_control::kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly}else{kSecAttrAccessibleWhenUnlockedThisDeviceOnly}).as_CFType(),
                     ),
                     (s(kSecValueData), CFData::from_buffer(&buf).as_CFType()),
                 ]);
@@ -85,6 +99,10 @@ fn stored(create: bool, account: &str) -> R<Zeroizing<Vec<u8>>> {
                     SecItemAdd(d.as_concrete_TypeRef(), std::ptr::null_mut()) == 0,
                     "Échec de création dans le trousseau",
                 )?;
+            }
+            if background {
+                let readback = stored_item(false, account, None, true)?;
+                require(*readback == *buf, "Échec de vérification du Trousseau")?;
             }
             buf
         }
@@ -122,4 +140,78 @@ pub fn local_key(create: bool) -> R<Zeroizing<Vec<u8>>> {
         write(&id, digest.as_bytes())?;
     }
     Ok(key)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn result_key(
+    legacy: bool,
+    create: bool,
+    seed: Option<&[u8]>,
+    interactive: bool,
+) -> R<Zeroizing<Vec<u8>>> {
+    use security_framework_sys::keychain::{
+        SecKeychainGetUserInteractionAllowed, SecKeychainSetUserInteractionAllowed,
+    };
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt,
+        path::Path,
+        sync::Mutex,
+    };
+    // HOME alone never isolates the login keychain. Refuse alternate homes before any Security call.
+    let mut buffer = vec![0u8; 16384];
+    let mut pw = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found = std::ptr::null_mut();
+    unsafe {
+        require(
+            libc::getpwuid_r(
+                libc::geteuid(),
+                pw.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            ) == 0
+                && !found.is_null()
+                && !(*found).pw_dir.is_null(),
+            "Compte macOS indisponible",
+        )?;
+        let home = Path::new(OsStr::from_bytes(
+            CStr::from_ptr((*found).pw_dir).to_bytes(),
+        ));
+        require(
+            home == crate::state::home(),
+            "Trousseau désactivé pour ce dossier personnel",
+        )?;
+    }
+    static INTERACTION: Mutex<()> = Mutex::new(());
+    let _guard = INTERACTION
+        .lock()
+        .map_err(|_| err("Trousseau indisponible"))?;
+    let account = if legacy {
+        "execution-legacy-v1"
+    } else {
+        "execution-v2"
+    };
+    if interactive {
+        return stored_item(create, account, seed, true);
+    }
+    // The file-keychain interaction flag is process-wide. The LaunchAgent runs in its own process.
+    let mut prior = 0;
+    unsafe {
+        require(
+            SecKeychainGetUserInteractionAllowed(&mut prior) == 0
+                && SecKeychainSetUserInteractionAllowed(0) == 0,
+            "Trousseau non interactif indisponible",
+        )?;
+    }
+    let result = stored_item(create, account, seed, true);
+    require(
+        unsafe { SecKeychainSetUserInteractionAllowed(prior) } == 0,
+        "État du Trousseau non restauré",
+    )?;
+    result
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn result_key(_: bool, _: bool, _: Option<&[u8]>, _: bool) -> R<Zeroizing<Vec<u8>>> {
+    Err(err("Trousseau macOS requis"))
 }

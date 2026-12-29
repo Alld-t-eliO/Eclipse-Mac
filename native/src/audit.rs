@@ -33,7 +33,7 @@ fn open_regular(path: &Path) -> io::Result<File> {
     }
     Ok(file)
 }
-fn key_file(path: &Path) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+pub(crate) fn key_file(path: &Path) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
     let f = crate::support::regular_input(path)?;
     let m = f.metadata()?;
     if m.uid() != unsafe { libc::geteuid() }
@@ -145,6 +145,44 @@ fn tag(text: &str) -> io::Result<[u8; 32]> {
     Ok(bytes)
 }
 
+// Only project explicitly supported scalar fields from a verified entry.
+fn public_context(details: &Value) -> Vec<String> {
+    [
+        ("profile", "Profil"),
+        ("name", "Nom"),
+        ("job", "Tâche"),
+        ("pid", "PID"),
+        ("container", "Conteneur"),
+        ("action", "Action"),
+        ("deep", "Analyse approfondie"),
+        ("origin", "Origine"),
+        ("count", "Nombre"),
+        ("mode", "Mode"),
+        ("started", "Début"),
+        ("finished", "Fin"),
+        ("duration_ms", "Durée (ms)"),
+        ("exit", "Code de sortie"),
+        ("archive", "Conservation"),
+        ("reason", "Motif"),
+    ]
+    .iter()
+    .filter_map(|(key, label)| {
+        let value = match &details[*key] {
+            Value::String(s) => safe(s),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(v) => {
+                if *v {
+                    "Oui".into()
+                } else {
+                    "Non".into()
+                }
+            }
+            _ => return None,
+        };
+        Some(format!("{label} · {value}"))
+    })
+    .collect()
+}
 fn check(
     line: &[u8],
     key: &[u8],
@@ -198,6 +236,13 @@ fn check(
         hex.to_owned(),
         Entry {
             summary,
+            at: safe(field("timestamp")),
+            event: safe(field("event")),
+            output: row["details"]["output"]
+                .as_str()
+                .filter(|s| crate::execution::valid_id(s))
+                .map(str::to_owned),
+            context: public_context(&row["details"]),
             success: if field("event").ends_with("-begin") {
                 None
             } else {
@@ -289,6 +334,10 @@ fn verify_chain(
 #[derive(Default)]
 pub struct Entry {
     pub summary: String,
+    pub at: String,
+    pub event: String,
+    pub context: Vec<String>,
+    pub output: Option<String>,
     pub success: Option<bool>,
     pub user_action: bool,
 }
@@ -480,4 +529,12 @@ pub fn logged<T>(event: &str, details: Value, f: impl FnOnce() -> io::Result<T>)
 
 pub fn interactive<T>(event: &str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     logged(event, serde_json::json!({"origin":"interactive"}), action)
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_context_omits_private_fields() {
+    let data = serde_json::json!({"origin":"interactive","profile":"demo","password":"private","key":"private","args":["private"],"name":{"key":"private"}});
+    let out = public_context(&data);
+    assert_eq!(out, vec!["Profil · demo", "Origine · interactive"]);
 }

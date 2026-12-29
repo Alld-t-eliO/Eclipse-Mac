@@ -37,16 +37,18 @@ fn files(p: &Profile) -> io::Result<()> {
             "  {} · Transferts rapides vers de nouveaux dossiers uniquement",
             p.label
         );
-        match select(&entries(&[
+        let mut menu = entries(&[
             ("p", "Double panneau Mac ⇄ serveur"),
             ("1", "Lister le dossier"),
             ("2", "Télécharger sur le Mac"),
             ("3", "Envoyer dans un nouveau dossier"),
             ("4", "SFTP interactif · bye pour revenir"),
             ("0", "Retour"),
-        ]))?
-        .as_str()
-        {
+        ]);
+        if crate::desktop::active() {
+            menu.retain(|(k, _)| k != "4");
+        }
+        match select(&menu)?.as_str() {
             "0" => return Ok(()),
             "p" => crate::transfers::open(p)?,
             "1" => display(request(p, "ls", &[&ask("Dossier distant [/]")?])?)?,
@@ -75,11 +77,11 @@ fn files(p: &Profile) -> io::Result<()> {
         }
     }
 }
-struct Container<'a> {
-    id: &'a str,
-    name: &'a str,
-    status: &'a str,
-    image: &'a str,
+pub(crate) struct Container<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) status: &'a str,
+    pub(crate) image: &'a str,
 }
 impl<'a> TryFrom<&'a str> for Container<'a> {
     type Error = io::Error;

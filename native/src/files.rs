@@ -4,7 +4,7 @@ use crate::{
     support::*,
     term::*,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Cursor, Read, Write},
@@ -13,80 +13,11 @@ use std::{
 };
 use walkdir::WalkDir;
 use zeroize::Zeroizing;
-pub fn memory() -> PathBuf {
-    location("ECLIPSE_MEMORY_PATH", app().join("memory.jsonl"))
-}
 pub fn recovery() -> PathBuf {
     location("ECLIPSE_RECOVERY_HOME", app().join("recovery"))
 }
 pub fn notes() -> R {
-    let p = memory();
-    let choice = ask("a Ajouter · d Supprimer par ID · s Chercher · 0 Retour")?;
-    if choice == "0" {
-        return Ok(());
-    }
-    let before = if p.try_exists()? {
-        state::bytes(&p)?
-    } else {
-        vec![]
-    };
-    let mut rows: Vec<Value> = before
-        .split(|b| *b == 10)
-        .filter(|s| !s.is_empty())
-        .map(serde_json::from_slice)
-        .collect::<Result<_, _>>()?;
-    match choice.as_str() {
-        "a" => {
-            let body = ask("Texte")?;
-            require(!body.is_empty(), "Texte vide")?;
-            let tags = ask("Tags CSV")?
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            let created = now();
-            let id = state::digest(created.as_bytes());
-            rows.push(json!({"id":&id[..16],"text":body,"project":ask("Projet")?,"tags":tags,"created_at":created,"source":"eclipse"}));
-        }
-        "d" => {
-            let id = ask("ID")?;
-            require(
-                !id.is_empty() && rows.iter().filter(|x| x["id"] == id).count() == 1,
-                "Identifiant inconnu ou en double",
-            )?;
-            confirm(&id)?;
-            rows.retain(|v| v["id"] != id);
-        }
-        _ => {
-            let q = ask("Filtrer")?.to_lowercase();
-            for v in rows
-                .iter()
-                .rev()
-                .filter(|v| v.to_string().to_lowercase().contains(&q))
-                .take(200)
-            {
-                ui_line!("{}", safe(&v.to_string()));
-            }
-            return pause();
-        }
-    }
-    let _l = lock(&p)?;
-    require(
-        if p.try_exists()? {
-            state::bytes(&p)? == before
-        } else {
-            before.is_empty()
-        },
-        "Notes modifiées",
-    )?;
-    let mut data = Vec::new();
-    for row in rows {
-        serde_json::to_writer(&mut data, &row)?;
-        data.push(10);
-    }
-    require(data.len() <= 4194304, "Fichier de notes trop volumineux")?;
-    audit::interactive("notes", || write(&p, &data))
+    page("Bloc-notes privé · ouvre Eclipse → Bloc-notes pour consulter ou importer tes anciennes notes. La console ne lit et n’écrit plus de notes en clair.")
 }
 pub fn fresh(p: &Path) -> R<File> {
     OpenOptions::new()
@@ -201,7 +132,6 @@ fn snapshot_inner() -> R<String> {
         .tempdir_in(&root)?;
     let journal = home().join(".local/state/eclipse/audit.jsonl");
     let mut sources = vec![
-        memory(),
         crate::tasks::scripts(),
         journal.clone(),
         app().join("favorites.json"),

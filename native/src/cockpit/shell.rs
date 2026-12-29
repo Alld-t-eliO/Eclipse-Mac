@@ -46,6 +46,9 @@ pub fn title(title: &str) {
     })
 }
 pub fn line(args: std::fmt::Arguments<'_>) {
+    if crate::desktop::active() {
+        return crate::desktop::line(&args.to_string());
+    }
     if !active() {
         println!("{args}");
         return;
@@ -232,6 +235,9 @@ impl Page {
 
 // Keep sensitive input out of Page and Ratatui's diff buffers.
 pub fn password(prompt: &str) -> R<String> {
+    if crate::desktop::active() {
+        return crate::desktop::input("password", prompt, &[]);
+    }
     if active() {
         Window::new()?.render(&[], None, "Saisie masquée")?;
         let (_, height) = terminal::size()?;
@@ -242,4 +248,19 @@ pub fn password(prompt: &str) -> R<String> {
         )?;
     }
     rpassword::prompt_password(prompt)
+}
+
+#[cfg(test)]
+pub(super) fn demo(f: &mut Frame, ink: Ink, detail: &str) {
+    let page = Page {
+        title: "SANTÉ GÉNÉRALE".into(),
+        lines: detail.lines().map(String::from).collect(),
+        password_current: true,
+        ..Page::default()
+    };
+    let labels: Vec<_> = crate::health::actions()
+        .iter()
+        .map(|(k, l)| format!("[{k}] {l}"))
+        .collect();
+    page.draw(f, ink, &labels, Some(0), &labels[0], &mut 0);
 }

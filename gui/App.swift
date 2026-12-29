@@ -182,7 +182,7 @@ struct Root: View {
                     Label(
                       store.busy
                         ? "Lecture…"
-                        : (store.page == .servers ? "Relire les profils" : "Actualiser"),
+                        : ([.servers,.docker].contains(store.page) ? "Relire les profils" : "Actualiser"),
                       systemImage: "arrow.clockwise")
                   }.disabled(store.busy).keyboardShortcut("r")
                 }.padding(.bottom, 6)

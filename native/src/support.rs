@@ -152,7 +152,16 @@ pub fn page(s: &str) -> R {
             .join("\n"),
     )
 }
-pub fn stream(mut c: Command, input: &[u8], seconds: u64, mut sink: impl FnMut(&[u8]) -> R) -> R {
+pub fn stream(c: Command, input: &[u8], seconds: u64, sink: impl FnMut(&[u8]) -> R) -> R {
+    stream_status(c, input, seconds, sink, &mut None)
+}
+pub fn stream_status(
+    mut c: Command,
+    input: &[u8],
+    seconds: u64,
+    mut sink: impl FnMut(&[u8]) -> R,
+    code: &mut Option<i32>,
+) -> R {
     require(input.len() <= 4096, "Request too large")?;
     let mut child = c
         .process_group(0)
@@ -210,6 +219,7 @@ pub fn stream(mut c: Command, input: &[u8], seconds: u64, mut sink: impl FnMut(&
             crate::work::check()?;
             if let Some(s) = child.try_wait()? {
                 reaped = true;
+                *code = s.code();
                 return require(s.success(), &format!("Échec de la commande ({s})"));
             }
             require(Instant::now() < deadline, "Délai de commande dépassé")?;
