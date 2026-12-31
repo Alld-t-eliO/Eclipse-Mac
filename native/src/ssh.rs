@@ -93,6 +93,8 @@ pub fn plan(fields: &[String]) -> io::Result<Vec<String>> {
         || host.len() > 253
         || !valid(host, "_.:-")
         || !valid(user, "_.-")
+        || user.eq_ignore_ascii_case("root")
+        || user == "0"
         || (host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err())
     {
         return Err(bad());

@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 const LABEL: &str = "local.eclipse.run-due";
-fn installed() -> PathBuf {
+pub(crate) fn installed() -> PathBuf {
     home().join(".local/share/eclipse-native/bin/eclipse")
 }
 fn file() -> PathBuf {
@@ -20,14 +20,17 @@ fn file() -> PathBuf {
         .join(format!("{LABEL}.plist"))
 }
 pub fn manifest() -> R<Vec<u8>> {
+    agent_manifest(LABEL, "--scheduled-tick")
+}
+pub(crate) fn agent_manifest(label: &str, flag: &str) -> R<Vec<u8>> {
     let mut d = plist::Dictionary::new();
     let exe = installed();
-    d.insert("Label".into(), LABEL.into());
+    d.insert("Label".into(), label.into());
     d.insert(
         "ProgramArguments".into(),
         plist::Value::Array(vec![
             exe.to_str().ok_or_else(|| err("Chemin invalide"))?.into(),
-            "--scheduled-tick".into(),
+            flag.into(),
         ]),
     );
     d.insert("StartInterval".into(), 300i64.into());
@@ -49,7 +52,7 @@ fn configured(p: &Path) -> R<bool> {
         Err(e) => Err(e),
     }
 }
-fn check_install() -> R {
+pub(crate) fn check_install() -> R {
     require(
         cfg!(target_os = "macos")
             && std::env::current_exe()?.canonicalize()? == installed()

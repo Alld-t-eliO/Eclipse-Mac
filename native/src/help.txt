@@ -1,4 +1,4 @@
-ECLIPSE 2.0 · Rust CLI
+ECLIPSE 2.1 RC3 · By Aegon
 eclipse [--today | --hub | --local | --version]
 --system --processes --memory --caches --security
 --offline --offline-alerts --history --verify-audit
@@ -35,3 +35,5 @@ Accueil interactif  Ctrl+P ou F1 ouvre la palette de commandes
 --verify-local FICHIER.els        Contrôler une archive locale
 --open-local SOURCE.els SORTIE    Déchiffrer dans un nouveau fichier
 --open-local-kit SOURCE.els SORTIE    Déchiffrer à l’aide du kit local
+
+  --security-center    Posture et incidents filtrés, sans rapport confidentiel

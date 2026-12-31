@@ -552,6 +552,51 @@ pub fn edit(op: &str, p: Option<&Profile>) -> R {
         save(&file, &data)
     })
 }
+pub(crate) fn security_containers(p: &Profile) -> R<String> {
+    current(p)?;
+    require(
+        allowed(get(&p.raw, "role"), "list"),
+        "Rôle Docker insuffisant",
+    )?;
+    let data = capture(command(p, "list", "")?, &[], 20)?;
+    current(p)?;
+    Ok(data)
+}
+// Fixed, read-only extension of the existing batch probe. No user command or forwarding.
+pub(crate) fn security_probe(p: &Profile, deep: bool) -> R<String> {
+    current(p)?;
+    validate(&p.raw)?;
+    let user = get(&p.raw, "user");
+    require(
+        !user.is_empty()
+            && !user.eq_ignore_ascii_case("root")
+            && user != "0"
+            && allowed(get(&p.raw, "role"), "probe"),
+        "Compte SSH non privilégié explicite requis",
+    )?;
+    let mut args = ssh::plan(&fields(p, "probe")?)?;
+    let probe = args.pop().ok_or_else(|| err("Sonde absente"))?;
+    let extra = if deep {
+        include_str!("adaptive/inventory.cmd")
+    } else {
+        ""
+    };
+    let c = command(p, "probe", "")?;
+    let mut clean = Command::new(c.get_program());
+    clean.env_clear();
+    for (k, v) in c.get_envs() {
+        if let Some(v) = v {
+            clean.env(k, v);
+        }
+    }
+    clean.args(args).arg(format!(
+        "test \"$(id -u)\" -gt 0 || exit 77\n{probe}\n{extra}\nprintf 'end=1\\n'"
+    ));
+    let data = capture(clean, &[], 25)?;
+    current(p)?;
+    Ok(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

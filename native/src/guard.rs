@@ -1,5 +1,15 @@
 use crate::{audit, support::*};
 use zeroize::Zeroizing;
+// Keep the Security.framework status separate from errno and all secret data.
+#[derive(Debug)]
+pub(crate) struct KeychainStatus(pub i32);
+impl std::fmt::Display for KeychainStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Accès au Trousseau impossible")
+    }
+}
+impl std::error::Error for KeychainStatus {}
+
 pub fn unlock(label: &str) -> R {
     let res = auth(label);
     audit::record("touch-id", res.is_ok(), serde_json::json!({"action":label}))?;
@@ -93,6 +103,7 @@ fn stored_item(
                         s(kSecAttrAccessible),
                         s(if background {security_framework_sys::access_control::kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly}else{kSecAttrAccessibleWhenUnlockedThisDeviceOnly}).as_CFType(),
                     ),
+                    (s(kSecAttrSynchronizable), core_foundation::boolean::CFBoolean::false_value().as_CFType()),
                     (s(kSecValueData), CFData::from_buffer(&buf).as_CFType()),
                 ]);
                 require(
@@ -105,6 +116,9 @@ fn stored_item(
                 require(*readback == *buf, "Échec de vérification du Trousseau")?;
             }
             buf
+        }
+        Err(e) if account == "security-memory-v1" => {
+            return Err(std::io::Error::other(KeychainStatus(e.code())))
         }
         _ => return Err(err("Trousseau indisponible ou clé absente")),
     };
@@ -149,6 +163,32 @@ pub(crate) fn result_key(
     seed: Option<&[u8]>,
     interactive: bool,
 ) -> R<Zeroizing<Vec<u8>>> {
+    let account = if legacy {
+        "execution-legacy-v1"
+    } else {
+        "execution-v2"
+    };
+    account_key(account, create, seed, interactive)
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn monitor_key(create: bool, interactive: bool) -> R<Zeroizing<Vec<u8>>> {
+    account_key("security-memory-v1", create, None, interactive)
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn monitor_key(_: bool, _: bool) -> R<Zeroizing<Vec<u8>>> {
+    Err(err("Trousseau macOS requis"))
+}
+#[cfg(target_os = "macos")]
+fn account_key(
+    account: &str,
+    create: bool,
+    seed: Option<&[u8]>,
+    interactive: bool,
+) -> R<Zeroizing<Vec<u8>>> {
+    keychain_scope(interactive, || stored_item(create, account, seed, true))
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn keychain_scope<T>(interactive: bool, work: impl FnOnce() -> R<T>) -> R<T> {
     use security_framework_sys::keychain::{
         SecKeychainGetUserInteractionAllowed, SecKeychainSetUserInteractionAllowed,
     };
@@ -187,13 +227,8 @@ pub(crate) fn result_key(
     let _guard = INTERACTION
         .lock()
         .map_err(|_| err("Trousseau indisponible"))?;
-    let account = if legacy {
-        "execution-legacy-v1"
-    } else {
-        "execution-v2"
-    };
     if interactive {
-        return stored_item(create, account, seed, true);
+        return work();
     }
     // The file-keychain interaction flag is process-wide. The LaunchAgent runs in its own process.
     let mut prior = 0;
@@ -204,7 +239,7 @@ pub(crate) fn result_key(
             "Trousseau non interactif indisponible",
         )?;
     }
-    let result = stored_item(create, account, seed, true);
+    let result = work();
     require(
         unsafe { SecKeychainSetUserInteractionAllowed(prior) } == 0,
         "État du Trousseau non restauré",
@@ -214,4 +249,14 @@ pub(crate) fn result_key(
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn result_key(_: bool, _: bool, _: Option<&[u8]>, _: bool) -> R<Zeroizing<Vec<u8>>> {
     Err(err("Trousseau macOS requis"))
+}
+
+pub(crate) fn private_unlock(label: &str) -> R {
+    let res = auth(label);
+    audit::record(
+        "touch-id",
+        res.is_ok(),
+        serde_json::json!({"action":"security-center"}),
+    )?;
+    res
 }

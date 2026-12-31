@@ -257,7 +257,12 @@ pub(crate) fn count(report: &Value) -> usize {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|f| matches!(text(&f["level"]), "WARNING" | "ERROR" | "CRITICAL"))
+        .filter(|f| {
+            matches!(
+                text(&f["level"]),
+                "REVIEW" | "WARNING" | "ERROR" | "CRITICAL"
+            )
+        })
         .count()
 }
 fn same_scope(a: &Value, b: &Value) -> bool {
@@ -300,12 +305,17 @@ pub fn overview() -> (Vec<String>, Vec<String>) {
             paths.pop();
         }
     }
-    let mut reports = paths
+    let legacy = paths
         .into_sorted_vec()
         .into_iter()
         .map(|r| r.0)
         .filter_map(|(_, p)| json(&p).ok())
         .filter(|r| r["findings"].is_array());
+    let Ok(scans) = crate::adaptive::scans(2) else {
+        alerts.push("Historique chiffré indisponible · contrôle impossible".into());
+        return (alerts, changes);
+    };
+    let mut reports = scans.into_iter().chain(legacy);
     if let Some(last) = reports.next() {
         alerts.push(safe(&format!(
             "Dernière analyse · {} · {} alertes",

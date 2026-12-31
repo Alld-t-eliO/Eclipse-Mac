@@ -39,16 +39,22 @@ fn list() -> R<Vec<PathBuf>> {
     files.sort_unstable_by(|a, b| b.cmp(a));
     Ok(files.into_iter().map(|(_, p)| p).collect())
 }
+fn history() -> R<Vec<Value>> {
+    let mut v = crate::adaptive::scans(20)?;
+    for path in list()?.into_iter().take(40) {
+        v.push(state::json(&path)?)
+    }
+    Ok(v)
+}
 pub(crate) fn latest() -> R<Value> {
-    let missing = || err("Lancer d’abord une analyse");
-    if !reports().try_exists()? {
-        return Err(missing());
+    if let Some(v) = crate::adaptive::scans(1)?.pop() {
+        return Ok(v);
     }
-    let mut newest = None;
-    for candidate in report_paths()? {
-        newest = newest.max(Some(candidate?));
-    }
-    state::json(&newest.ok_or_else(missing)?.1)
+    let file = list()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| err("Lancer d’abord une analyse"))?;
+    state::json(&file)
 }
 fn finding(id: &str, title: &str, level: &str, info: &str, fix: &str) -> Value {
     json!({"id":id,"title":safe(title),"level":level,"detail":safe(info.trim_end()),"remediation":fix})
@@ -203,7 +209,11 @@ pub fn scan(deep: bool) -> R<Value> {
                         findings.push(finding(
                             &format!("{id}.{count}"),
                             name,
-                            "WARNING",
+                            if name == "network" {
+                                "REVIEW"
+                            } else {
+                                "WARNING"
+                            },
                             line,
                             fix,
                         ));
@@ -326,12 +336,10 @@ pub fn scan(deep: bool) -> R<Value> {
         "Vérifier les mises à jour du système",
     ));
     let report = json!({"created_at":now(),"findings":findings,"scan":{"revision":10,"deep":deep,"requested":requested,"checks":checks}});
-    let dest = reports().join(format!(
-        "scan-{}.json",
-        jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S-%9f")
-    ));
     crate::work::progress(requested.len(), requested.len(), "Enregistrement")?;
-    audit::logged("scan", json!({"deep":deep}), || save(&dest, &report))?;
+    audit::logged("scan", json!({"deep":deep}), || {
+        crate::adaptive::remember_scan(&report)
+    })?;
     Ok(report)
 }
 pub fn summary(v: &Value) -> String {
@@ -347,6 +355,10 @@ pub fn summary(v: &Value) -> String {
             text(&f["detail"])
         ));
         if !matches!(text(&f["level"]), "OK" | "INFO") {
+            out.push_str(&format!(
+                "  {}\n",
+                text(&crate::diagnostics::finding(f)["explanation"])
+            ));
             out.push_str(&format!("  → {}\n", text(&f["remediation"])));
         }
     }
@@ -444,8 +456,10 @@ fn compare(old: &Value, new: &Value) -> R<String> {
     Ok(out)
 }
 fn baseline_diff() -> R {
-    let old = state::json(&app().join("security-baseline.json"))
-        .map_err(|_| err("Référence absente ou illisible. Utiliser Sécurité → 4."))?;
+    let mut old = crate::adaptive::comparison(None)?;
+    if old.is_null() {
+        old = state::json(&app().join("security-baseline.json"))?;
+    }
     page(&compare(&old, &latest()?)?)
 }
 pub(crate) fn alert_lines() -> R<(String, Vec<String>)> {
@@ -564,7 +578,6 @@ fn secrets() -> R {
 }
 const MB: u64 = 1048576;
 pub fn menu() -> R {
-    let baseline = app().join("security-baseline.json");
     let policy = app().join("security-policy.json");
     loop {
         header("SÉCURITÉ // LOCAL");
@@ -572,12 +585,12 @@ pub fn menu() -> R {
             ("1", "Analyse"),
             ("2", "Analyse approfondie et mises à jour"),
             ("3", "Rapports"),
-            ("4", "Définir le dernier rapport comme référence"),
+            ("4", "Repère de diagnostic · sans validation de confiance"),
             ("5", "Comparer à la référence"),
             ("6", "Évaluer les règles"),
             ("7", "Secrets potentiels · chemins uniquement"),
             ("8", "Enregistrer le changement de mot de passe"),
-            ("9", "Exporter le dernier rapport JSON"),
+            ("9", "Centre adaptatif · résumé filtré"),
             ("0", "Retour"),
         ]))?
         .as_str()
@@ -586,31 +599,25 @@ pub fn menu() -> R {
             "1" => show(false)?,
             "2" => show(true)?,
             "3" => {
-                let files = list()?;
-                let m: Menu = files
+                let files = history()?;
+                let menu = files
                     .iter()
-                    .take(40)
                     .enumerate()
-                    .map(|(i, f)| {
-                        (
-                            (i + 1).to_string(),
-                            f.file_name().unwrap().to_string_lossy().to_string(),
-                        )
-                    })
+                    .map(|(i, f)| ((i + 1).to_string(), safe(text(&f["created_at"]))))
                     .chain(entries(&[("0", "Retour")]))
-                    .collect();
-                if let Some(p) = select(&m)?
+                    .collect::<Menu>();
+                if let Some(r) = select(&menu)?
                     .parse::<usize>()
                     .ok()
-                    .and_then(|n| n.checked_sub(1))
-                    .and_then(|n| files.get(n))
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| files.get(i))
                 {
-                    page(&summary(&state::json(p)?))?;
+                    page(&summary(r))?
                 }
             }
             "4" => {
                 guard::unlock("Enregistrer la référence de sécurité")?;
-                save(&baseline, &latest()?)?;
+                crate::adaptive::comparison(Some(&latest()?))?;
             }
             "5" => baseline_diff()?,
             "6" => {
@@ -629,7 +636,7 @@ pub fn menu() -> R {
                         out.push_str(&format!("Incomplet · {k}\n"));
                     }
                 }
-                let ranks = ["OK", "INFO", "WARNING", "ERROR", "CRITICAL"];
+                let ranks = ["OK", "INFO", "REVIEW", "WARNING", "ERROR", "CRITICAL"];
                 let rank = |s: &str| ranks.iter().position(|x| *x == s).unwrap_or(5);
                 for f in v["findings"].as_array().ok_or_else(|| err("Report"))? {
                     let id = text(&f["id"]);
@@ -664,8 +671,7 @@ pub fn menu() -> R {
                 save(&p, &v)?;
             }
             "9" => {
-                let mut f = crate::files::fresh(&path(&ask("Chemin du nouveau rapport")?)?)?;
-                serde_json::to_writer_pretty(&mut f, &latest()?)?;
+                page(&crate::adaptive::summary()?)?;
             }
             _ => {}
         }
@@ -707,11 +713,11 @@ fn recommendations(report: &Value) -> R<Vec<String>> {
 pub fn diagnostics() -> R {
     loop {
         header("DIAGNOSTIC ET CORRECTIONS");
-        let paths = list()?;
+        let paths = history()?;
         let Some(p) = paths.first() else {
             return page("Lancer une analyse du Mac avec 1 depuis l’accueil");
         };
-        let report = state::json(p)?;
+        let report = p.clone();
         let rows = recommendations(&report)?;
         ui_line!(
             "{} · {} recommandations",
@@ -738,7 +744,7 @@ pub fn diagnostics() -> R {
             "2" => {
                 let mut found = None;
                 for path in paths.iter().skip(1) {
-                    let old = state::json(path)?;
+                    let old = path.clone();
                     if let Ok(delta) = compare(&old, &report) {
                         found = Some(delta);
                         break;

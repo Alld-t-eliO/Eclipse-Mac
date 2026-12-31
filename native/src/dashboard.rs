@@ -22,13 +22,24 @@ pub fn sample(id: &str, v: &Value, cfg: &Value, failed: bool) -> R {
     let file = history(id);
     let lockfile = lock(&file)?;
     let mut rows = load(&file, json!([]))?;
-    let alert = failed
+    let exceeded = failed
         || ["cpu", "ram", "disk"].iter().any(|&k| {
             v[k].as_f64()
                 .is_some_and(|n| n >= cfg[k].as_f64().unwrap_or(100.))
         });
-    let mut point =
-        json!({"at":now(),"cpu":v["cpu"],"ram":v["ram"],"disk":v["disk"],"alert":alert});
+    let previous = rows.as_array().and_then(|r| r.last());
+    let alert = previous.is_some_and(|last| {
+        let same = last["cause"] == if failed { "unavailable" } else { "load" };
+        (exceeded && same && last["exceeded"] == true)
+            || (last["alert"] == true
+                && (exceeded
+                    || ["cpu", "ram", "disk"].iter().any(|k| {
+                        v[*k]
+                            .as_f64()
+                            .is_some_and(|n| n > cfg[*k].as_f64().unwrap_or(100.) - 5.)
+                    })))
+    });
+    let mut point = json!({"at":now(),"cpu":v["cpu"],"ram":v["ram"],"disk":v["disk"],"alert":alert,"exceeded":exceeded,"cause":if failed{"unavailable"}else{"load"}});
     if id != "mac" {
         point["online"] = json!(v["error"] == "");
         for k in [

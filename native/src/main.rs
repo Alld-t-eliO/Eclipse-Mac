@@ -2,6 +2,7 @@
 macro_rules! ui_line {
     ($($arg:tt)*) => { crate::cockpit::shell::line(format_args!($($arg)*)) }
 }
+mod adaptive;
 mod admin;
 mod audit;
 mod batch;
@@ -10,6 +11,7 @@ mod cockpit;
 mod comparison;
 mod dashboard;
 mod desktop;
+mod diagnostics;
 mod doctor;
 mod execution;
 mod explorer;
@@ -275,6 +277,13 @@ fn main() -> Result<()> {
         ["--desktop", op, tag] => return desktop::run(op, Some(tag)),
         ["--desktop-console", op, tag] => return desktop::console(op, tag),
         ["--inspect", rest @ ..] => return inspection::dispatch(rest),
+        ["--adaptive"] => return adaptive::dispatch(),
+        ["--monitor-tick"] => return adaptive::tick(),
+        ["--security-center"] => {
+            println!("{}", adaptive::summary()?);
+            return Ok(());
+        }
+        ["--signature-section", section] => return signature::partial(section),
         ["--signature"] => return signature::overview(),
         ["--signature-theme", theme] => {
             return preferences::change(|s| s.theme = theme.to_string())
@@ -365,7 +374,7 @@ fn main() -> Result<()> {
     let mut alerts = false;
     loop {
         print!(
-            "\x1b[2J\x1b[H\x1b[1;36m ECLIPSE 2.0 // CENTRE DE CONTRÔLE   ·   Rust CLI\x1b[0m\n\n"
+            "\x1b[2J\x1b[H\x1b[1;36m ECLIPSE 2.1 RC3 // CENTRE DE CONTRÔLE   ·   By Aegon\x1b[0m\n\n"
         );
         if let Some(rows) = &table {
             println!("{}", fleet::render(rows, alerts));
