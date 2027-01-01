@@ -26,7 +26,7 @@ struct VaultFailure: LocalizedError {
 
 // Only the GUI owns the protected key reference. The private key never leaves the Secure Enclave.
 enum NoteKeys {
-  private static let notesService = "local.aegon.eclipse.private-notebooks.v1"
+  private static let notesService = "local.eclipse.community.private-notebooks.v1"
   private struct Reference: Codable {
     let enclave: Data
     let peer: Data
@@ -78,7 +78,12 @@ enum NoteKeys {
         report ? "Eclipse · Rapports confidentiels" : "Eclipse · Bloc-notes privé"
       entry[kSecValueData as String] = try PropertyListEncoder().encode(
         Reference(enclave: secret.dataRepresentation, peer: peer.x963Representation))
-      guard SecItemAdd(entry as CFDictionary, nil) == errSecSuccess else {
+      entry[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+      var saved: CFTypeRef?
+      guard SecItemAdd(entry as CFDictionary, nil) == errSecSuccess,
+        SecItemCopyMatching(search as CFDictionary, &saved) == errSecSuccess,
+        let data = saved as? Data, data == (entry[kSecValueData as String] as? Data)
+      else {
         throw VaultFailure(
           "Création de la clé impossible. Réessaie après avoir vérifié le Trousseau.")
       }
@@ -194,7 +199,7 @@ enum NoteIO {
 
 final class NoteVault {
   static let home = URL.applicationSupportDirectory.appendingPathComponent(
-    "Eclipse/PrivateNotebooks", isDirectory: true)
+    "Eclipse/PrivateNotebooksCommunity", isDirectory: true)
   static let limit = 16 * 1024 * 1024
   private static let v1 = Data("Eclipse.Notes.1".utf8)
   private static let v2 = Data("Eclipse.Notes.2".utf8)

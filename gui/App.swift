@@ -113,7 +113,7 @@ struct Root: View {
             if !small {
               VStack(alignment: .leading, spacing: 3) {
                 Text(profile.display).foregroundStyle(Ink.text).lineLimit(1)
-                Text("Eclipse " + (store.snapshot?.version ?? "") + " · Aegon").secondary()
+                Text("Eclipse " + (store.snapshot?.version ?? "")).secondary()
                   .lineLimit(1)
               }
               Spacer(minLength: 0)

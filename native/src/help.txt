@@ -1,4 +1,4 @@
-ECLIPSE 2.1 RC3 · By Aegon
+ECLIPSE 2.1 RC3
 eclipse [--today | --hub | --local | --version]
 --system --processes --memory --caches --security
 --offline --offline-alerts --history --verify-audit

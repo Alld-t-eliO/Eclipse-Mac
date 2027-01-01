@@ -164,7 +164,6 @@ pub fn stream_script(
     stream_status(c, &[], seconds, sink, code, true)
 }
 
-
 #[cfg(target_os = "macos")]
 fn script_finished(pid: u32) -> R<bool> {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };

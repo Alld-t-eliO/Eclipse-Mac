@@ -92,27 +92,142 @@ struct Snapshot: Decodable {
   let settings: Preferences
   var servers, activity, copies, security, docker: GroupData
 }
-enum Backend {
-  static func execute(_ args: [String]) throws -> Data {
-    let process = Process()
-    let output = Pipe()
-    process.executableURL = Bundle.main.url(forAuxiliaryExecutable: "eclipse-engine")
-    guard process.executableURL != nil else { throw CocoaError(.fileNoSuchFile) }
-    process.arguments = args
-    process.standardOutput = output
-    process.standardInput = FileHandle.nullDevice
-    process.standardError = FileHandle.nullDevice
-    try process.run()
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    guard process.terminationStatus == 0 else {
-      throw NSError(
-        domain: "Eclipse", code: 1,
-        userInfo: [
-          NSLocalizedDescriptionKey:
-            "Échec de la commande Eclipse. Vérifie le journal et les préférences dans le terminal."
-        ])
+enum EngineLimits {
+  static let adaptiveRequest = 16_384
+  static let answer = 4096
+  static let frame = 16 << 20
+  static let chunk = 65_536
+
+  static func budget(_ args: [String], input: Data?) throws -> (bytes: Int, seconds: Int) {
+    guard !args.isEmpty, args.count <= 7,
+      args.allSatisfy({ $0.utf8.count <= answer && !$0.contains(where: { $0.isNewline || $0 == "\0" }) })
+    else { throw VaultFailure("Paramètres du moteur incorrects.") }
+    if let input {
+      guard args == ["--adaptive"], !input.isEmpty, input.count <= adaptiveRequest else {
+        throw VaultFailure("Requête de supervision incorrecte.")
+      }
+      return (4 << 20, 240)
     }
+    switch (args[0], args.count) {
+    case ("--signature", 1), ("--signature-section", 2): return (frame, 90)
+    case ("--signature-theme", 2): return (chunk, 30)
+    case ("--inspect", 2...7): return (8 << 20, 240)
+    default: throw VaultFailure("Commande de bureau incorrecte.")
+    }
+  }
+
+  static func environment(_ source: [String: String], terminal: Bool) -> [String: String] {
+    var keys = ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_CTYPE", "SSH_AUTH_SOCK"]
+    if !terminal {
+      keys += ["ECLIPSE_AUTOMATION_HOME", "ECLIPSE_FAVORIS_PATH", "ECLIPSE_INFRA_HOME",
+        "ECLIPSE_PLUGINS_HOME", "ECLIPSE_RECOVERY_HOME", "ECLIPSE_SCRIPTS_HOME",
+        "ECLIPSE_SECURITY_STATE_PATH"]
+    }
+    var env = source.filter { keys.contains($0.key) }
+    env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+    if terminal {
+      env["TERM"] = "xterm-256color"
+      env["COLORTERM"] = "truecolor"
+    }
+    return env
+  }
+
+  // A dialogue writer waits for an answer after each short frame. Read one
+  // available chunk, never wait for the requested byte count or EOF.
+  static func readChunk(_ reader: FileHandle) throws -> Data {
+    var data = Data(count: chunk)
+    while true {
+      let n = data.withUnsafeMutableBytes { raw in
+        Darwin.read(reader.fileDescriptor, raw.baseAddress!, raw.count)
+      }
+      if n < 0 && errno == EINTR { continue }
+      guard n >= 0 else { throw VaultFailure("Lecture du moteur interrompue.") }
+      data.count = n
+      return data
+    }
+  }
+
+  static func stop(_ process: Process) {
+    guard process.isRunning else { return }
+    process.terminate()
+    DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+      if process.isRunning { _ = Darwin.kill(process.processIdentifier, SIGKILL) }
+    }
+  }
+}
+
+enum Backend {
+  // Called on a worker. Bound both pipe directions and the wait after EOF.
+  static func execute(_ args: [String], input: Data? = nil, auditReceipt: Bool = false) throws -> Data {
+    let budget = try EngineLimits.budget(args, input: input)
+    guard let exe = Bundle.main.url(forAuxiliaryExecutable: "eclipse-engine") else {
+      throw VaultFailure("Moteur introuvable.")
+    }
+    let process = Process(), output = Pipe(), writer = input.map { _ in Pipe() }
+    process.executableURL = exe
+    process.arguments = args
+    process.environment = EngineLimits.environment(ProcessInfo.processInfo.environment, terminal: false)
+    process.standardOutput = output
+    if let writer { process.standardInput = writer } else { process.standardInput = FileHandle.nullDevice }
+    process.standardError = FileHandle.nullDevice
+    let ended = DispatchSemaphore(value: 0)
+    process.terminationHandler = { _ in ended.signal() }
+    if !auditReceipt { try Task.checkCancellation() }
+    do { try process.run() } catch { throw VaultFailure("Démarrage du moteur impossible.") }
+    let reader = output.fileHandleForReading
+    var completed = false
+    defer {
+      try? writer?.fileHandleForWriting.close()
+      try? reader.close()
+      if !completed { EngineLimits.stop(process) }
+    }
+    let deadline = DispatchTime.now() + .seconds(budget.seconds)
+    func check() throws {
+      if !auditReceipt { try Task.checkCancellation() }
+      guard DispatchTime.now() < deadline else {
+        throw VaultFailure("Délai dépassé. Vérifie le journal avant de réessayer.")
+      }
+    }
+    func ready(_ fd: Int32, _ events: Int32) throws {
+      var p = pollfd(fd: fd, events: Int16(events), revents: 0)
+      while true {
+        try check()
+        let n = Darwin.poll(&p, 1, 200)
+        if n > 0 { return }
+        if n < 0 && errno != EINTR { throw VaultFailure("Communication interrompue.") }
+      }
+    }
+    if let input, let writer {
+      let handle = writer.fileHandleForWriting, fd = handle.fileDescriptor
+      guard fcntl(fd, F_SETNOSIGPIPE, 1) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
+        throw VaultFailure("Canal indisponible.")
+      }
+      try input.withUnsafeBytes { bytes in
+        var sent = 0
+        while sent < bytes.count {
+          try ready(fd, POLLOUT)
+          let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: sent), bytes.count - sent)
+          if n < 0 && (errno == EAGAIN || errno == EINTR) { continue }
+          guard n > 0 else { throw VaultFailure("Requête interrompue.") }
+          sent += n
+        }
+      }
+      try handle.close()
+    }
+    var data = Data()
+    while true {
+      try ready(reader.fileDescriptor, POLLIN)
+      let part = try EngineLimits.readChunk(reader)
+      if part.isEmpty { break }
+      guard part.count <= budget.bytes - data.count else { throw VaultFailure("Réponse trop volumineuse.") }
+      data.append(part)
+    }
+    while ended.wait(timeout: .now() + .milliseconds(200)) == .timedOut { try check() }
+    try check()
+    guard process.terminationReason == .exit, process.terminationStatus == 0,
+      !data.isEmpty || args.first == "--signature-theme"
+    else { throw VaultFailure("Moteur indisponible ou réponse incomplète. Vérifie le journal.") }
+    completed = true
     return data
   }
   static func read() throws -> Snapshot {

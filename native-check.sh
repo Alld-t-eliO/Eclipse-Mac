@@ -24,7 +24,7 @@ echo '{"at":"2025-01-01T10:00:00+00:00","cpu":1,"disk":2,"ram":1,"error":""}' > 
 echo '{"text":"fixture-note","created_at":"2025-01-01"}' > "$tmp/memory.jsonl"
 printf 'i\nt\n3\n0\n10\n1\n1\n0\n0\n4\n0\n5\n0\n0\n0\n' | "$exe" --hub > "$tmp/view"
 if grep -Fq fixture-note "$tmp/view"; then exit 1; fi
-for label in ACCUEIL 'TOUS LES OUTILS' 'Rust CLI' 'Bloc-notes privé' 'DISTANT' 'demo · OK' 'FERMETURE RÉUSSIE'; do
+for label in ACCUEIL 'TOUS LES OUTILS' 'ECLIPSE' 'Bloc-notes privé' 'DISTANT' 'demo · OK' 'FERMETURE RÉUSSIE'; do
   grep -Fq "$label" "$tmp/view" || { echo "Missing native view: $label"; exit 1; }
 done
 printf 'i\n0\n0\n' | "$exe" > "$tmp/today"

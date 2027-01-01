@@ -3,11 +3,12 @@ import SwiftUI
 struct DockerHost: Identifiable {
   let name: String
   let server: Record?
-  var id: String { server?.revision ?? "local" }
+  var id: String { remote ? "remote:" + (server?.revision ?? "missing") : "local" }
   var remote: Bool { server != nil }
-  var permitted: Bool { !remote || ["operator", "admin"].contains(server?.role ?? "") }
+  var permitted: Bool { !remote || (server?.revision?.isEmpty == false && ["operator", "admin"].contains(server?.role ?? "")) }
   func args(_ operation: String, _ cid: String = "", _ phrase: String = "") -> [String] {
-    ["docker", server?.title ?? "", server?.revision ?? "", operation, cid, phrase]
+    if let server, server.title.isEmpty || server.revision?.isEmpty != false { return [] }
+    return ["docker", server?.title ?? "", server?.revision ?? "", operation, cid, phrase]
   }
 }
 
@@ -18,7 +19,14 @@ struct DockerPage: View {
   @EnvironmentObject var store: Store
   var body: some View {
     if let host = chosen {
-      DockerMachine(host: host) { chosen = nil }.id(host.id)
+      if !host.remote || (host.permitted && snapshot.servers.error == nil &&
+        snapshot.servers.items.contains { $0.revision == host.server?.revision && $0.title == host.server?.title && $0.role == host.server?.role }) {
+        DockerMachine(host: host) { chosen = nil }.id(host.id)
+      } else {
+        Panel("Profil indisponible ou modifié") {
+          Button("Relire les appareils") { chosen = nil; store.refresh() }
+        }
+      }
     } else {
       Panel("Appareils") {
         Text(
@@ -148,6 +156,7 @@ private struct DockerMachine: View {
         }
       }
     }.onAppear { if refreshed == nil { reload() } }
+      .onDisappear { listing.invalidate(); refreshed = nil }
       .sheet(item: $selected) { selection in
         ContainerPanel(host: host, item: selection.row, reload: reload)
       }
@@ -232,6 +241,7 @@ private struct ContainerPanel: View {
     }.padding(20).frame(width: 590, height: 490).background(Ink.bg).foregroundStyle(Ink.text)
       .buttonStyle(SignatureButton()).interactiveDismissDisabled(request.busy)
       .onAppear { load("stats") }
+      .onDisappear { request.invalidate() }
   }
   func read(_ op: String, _ title: String) -> some View {
     Button(title) { load(op) }.buttonStyle(SignatureButton(kind: tab == op ? .selected : .plain))

@@ -389,9 +389,7 @@ fn main() -> Result<()> {
     let mut table: Option<Vec<fleet::Row>> = None;
     let mut alerts = false;
     loop {
-        print!(
-            "\x1b[2J\x1b[H\x1b[1;36m ECLIPSE 2.1 RC3 // CENTRE DE CONTRÔLE   ·   By Aegon\x1b[0m\n\n"
-        );
+        print!("\x1b[2J\x1b[H\x1b[1;36m ECLIPSE 2.1 RC3 // CENTRE DE CONTRÔLE\x1b[0m\n\n");
         if let Some(rows) = &table {
             println!("{}", fleet::render(rows, alerts));
         }

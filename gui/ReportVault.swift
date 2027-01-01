@@ -139,6 +139,32 @@ enum ReportVault {
   static func transfer(_ report: ConfidentialReport?, name: String?, asset: String) async throws
     -> (ConfidentialReport?, [String])
   {
+    let action = report != nil ? "report-export" : (name == nil ? "report-list" : "report-open")
+    let id = SHA256.hash(data: Data(UUID().uuidString.utf8)).map { String(format: "%02x", $0) }.joined()
+    func record(_ outcome: String) throws {
+      _ = try MonitorAPI.call([
+        "schema": 1, "asset": asset, "op": "report-outcome", "action": action,
+        "id": id, "outcome": outcome,
+      ])
+    }
+    let result: (ConfidentialReport?, [String])
+    do {
+      result = try await perform(report, name: name, asset: asset, action: action, id: id)
+    } catch {
+      let cancelled = error is CancellationError
+        || (error as? LAError).map { [.userCancel, .appCancel, .systemCancel].contains($0.code) } == true
+      let refused = error is LAError || (error as? VaultFailure)?.errorDescription == denied.errorDescription
+      do { try record(cancelled ? "cancelled" : (refused ? "denied" : "error")) }
+      catch { throw VaultFailure("Transfert non confirmé. Journal indisponible, vérifie le Bureau.") }
+      throw error
+    }
+    do { try record("success") }
+    catch { throw VaultFailure("Opération effectuée, journal final indisponible. Vérifie le Bureau avant de réessayer.") }
+    return result
+  }
+
+  private static func perform(_ report: ConfidentialReport?, name: String?, asset: String,
+                              action: String, id: String) async throws -> (ConfidentialReport?, [String]) {
     let auth = LAContext()
     auth.localizedFallbackTitle = ""
     defer { auth.invalidate() }
@@ -151,16 +177,18 @@ enum ReportVault {
     else { throw denied }
     try Task.checkCancellation()
     let _ = try MonitorAPI.call([
-      "schema": 1, "asset": asset, "op": report == nil ? "report-open" : "report-export",
+      "schema": 1, "asset": asset, "op": action, "id": id,
     ])
     let (url, fd) = try folder(create: report != nil)
     defer { Darwin.close(fd) }
-    let files = try FileManager.default.contentsOfDirectory(atPath: url.path).filter(valid).sorted()
+    let entries = try FileManager.default.contentsOfDirectory(atPath: url.path)
+    let files = entries.filter(valid).sorted()
     if report == nil && name == nil { return (nil, files) }
     let key = try NoteKeys.unlock(
-      existing: report == nil || !files.isEmpty, context: auth, report: true)
+      existing: report == nil || entries.contains { $0.lowercased().hasSuffix(".eclipsereport") }, context: auth, report: true)
     try Task.checkCancellation()
     if let report {
+      guard report.asset == asset else { throw denied }
       let data = try seal(report, key: key)
       let file =
         UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "") + ".eclipsereport"

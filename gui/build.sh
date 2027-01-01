@@ -1,6 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export CARGO_TARGET_DIR="$PWD/target"
+umask 022
+[[ ! -e target/Eclipse.app && ! -L target/Eclipse.app ]] || { echo "Bundle existant. Utiliser un répertoire de compilation vierge."; exit 1; }
 cargo build --release --locked --offline
 app="target/Eclipse.app"
 base="$app/Contents"
@@ -9,8 +12,8 @@ cp gui/Info.plist "$base/"
 install -m 644 gui/EclipseLogo.png "$base/Resources/EclipseLogo.png"
 install -m 755 target/release/eclipse "$base/MacOS/eclipse-engine"
 if [[ "${1:-}" == --cached-terminal ]]; then
-  key="2ac12e98beadedc67cd56e622285a38f369075b8 $(shasum -a 256 gui/tools/TerminalPolicy.swift) $(xcrun swiftc --version)"
-  [[ "$(cat target/terminal-lib/version)" == "$key" ]] || { echo "Cache SwiftTerm incompatible"; exit 1; }
+  cache_stamp="2ac12e98beadedc67cd56e622285a38f369075b8 $(shasum -a 256 gui/tools/TerminalPolicy.swift) $(xcrun swiftc --version)"
+  [[ "$(cat target/terminal-lib/version)" == "$cache_stamp" ]] || { echo "Cache SwiftTerm incompatible"; exit 1; }
   shasum -a 256 -c gui/tools/terminal-cache.sha256
 else
   bash gui/terminal-lib.sh
@@ -27,3 +30,5 @@ xcrun swiftc -I target/terminal-lib -L target/terminal-lib -lSwiftTerm -target a
 codesign --force --sign - "$base/MacOS/eclipse-engine"
 codesign --force --options runtime --sign - "$app"
 codesign --verify --deep --strict "$app"
+
+python3 -IB gui/deploy.py --manifest

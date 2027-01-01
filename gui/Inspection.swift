@@ -10,17 +10,38 @@ struct InspectionResult: Decodable {
   @Published var busy = false
   @Published var failure: String?
   @Published var result: InspectionResult?
+  private var generation = UUID()
+  private var worker: Task<InspectionResult, Error>?
+  func invalidate() {
+    worker?.cancel()
+    worker = nil
+    generation = UUID()
+    result = nil
+    busy = false
+    failure = nil
+  }
+  func hideReceipt() { invalidate() }
   func run(_ args: [String], completion: @escaping (InspectionResult) -> Void = { _ in }) {
     guard !busy else { return }
+    let ticket = generation
     busy = true
     failure = nil
     result = nil
+    let task = Task.detached {
+      let bytes = try Backend.execute(["--inspect"] + args)
+      let reply = try JSONDecoder().decode(InspectionResult.self, from: bytes)
+      guard reply.error != nil || reply.text != nil || reply.items != nil else {
+        throw VaultFailure("Réponse d’inspection incomplète.")
+      }
+      return reply
+    }
+    worker = task
     Task {
+      defer { if generation == ticket { worker = nil } }
       do {
-        let reply = try await Task.detached {
-          try JSONDecoder().decode(
-            InspectionResult.self, from: Backend.execute(["--inspect"] + args))
-        }.value
+        let reply = try await task.value
+        guard generation == ticket else { return }
+        if args.first == "result" && !NSApp.isActive { hideReceipt(); return }
         busy = false
         if let message = reply.error {
           failure = message
@@ -29,6 +50,7 @@ struct InspectionResult: Decodable {
           completion(reply)
         }
       } catch {
+        guard generation == ticket else { return }
         busy = false
         failure = error.localizedDescription
       }
@@ -360,7 +382,12 @@ struct RecordDetail: View {
                 Text(message).foregroundStyle(Ink.amber)
                 Button("Réessayer") { request.run(["result", id]) }
               }
-              if let output = request.result?.text { RunOutput(value: output) }
+              if let output = request.result?.text {
+                RunOutput(value: output)
+                Button("Masquer") { request.hideReceipt() }
+              } else if !request.busy && request.failure == nil {
+                Button("Consulter avec Touch ID") { request.run(["result", id]) }
+              }
             } else if item.status == "Début" {
               Text(
                 "Lancement enregistré. Le résultat apparaît dans une entrée distincte à la fin de l’action."
@@ -390,9 +417,17 @@ struct RecordDetail: View {
       .buttonStyle(SignatureButton()).onAppear {
         if item.processAlert {
           verify()
-        } else if let id = item.output {
-          request.run(["result", id])
         }
+      }
+      .onDisappear { request.invalidate() }
+      .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+        if item.output != nil && request.result != nil { request.hideReceipt() }
+      }
+      .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
+        if item.output != nil { request.hideReceipt() }
+      }
+      .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("com.apple.screenIsLocked"))) { _ in
+        if item.output != nil { request.hideReceipt() }
       }
   }
   var related: Page? {

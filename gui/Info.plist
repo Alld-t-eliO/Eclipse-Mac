@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>Eclipse</string>
-<key>CFBundleIdentifier</key><string>local.aegon.eclipse.signature</string>
+<key>CFBundleIdentifier</key><string>local.eclipse.community.signature</string>
 <key>CFBundleIconFile</key><string>Eclipse.icns</string>
 <key>CFBundleGetInfoString</key><string>Eclipse 2.1.0-rc.3</string>
 <key>CFBundleDisplayName</key><string>Eclipse</string>

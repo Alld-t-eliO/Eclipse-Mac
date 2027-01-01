@@ -592,7 +592,7 @@ fn secrets() -> R {
             if [
                 "PRIVATE KEY-----",
                 "AWS_SECRET_ACCESS_KEY=",
-                "OPENAI_API_KEY=",
+                "API_KEY=",
                 "GITHUB_TOKEN=",
                 "DISCORD_TOKEN=",
             ]

@@ -161,3 +161,51 @@ fn storage_failures_are_distinct() {
         assert_eq!(store::Issue::from_error(&e), issue);
     }
 }
+
+#[test]
+fn retention_cutoffs_keep_active_evidence_and_other_assets() -> R {
+    for days in [1, 7, 30, 90] {
+        let c = store::connection(None)?;
+        let p = Policy {
+            window: days,
+            retention: days,
+            ..Policy::default()
+        };
+        let cutoff = 100_000;
+        for asset in ["a", "b"] {
+            for at in [cutoff - 1, cutoff, cutoff + 1] {
+                put(
+                    &c,
+                    "observations",
+                    asset,
+                    &at.to_string(),
+                    at,
+                    &json!({"at":at}),
+                )?;
+            }
+        }
+        let evidence = json!({"status":"active","id":"fixture"});
+        for table in [
+            "incidents",
+            "user_decisions",
+            "baselines",
+            "behavior_profiles",
+        ] {
+            put(&c, table, "a", "fixture", cutoff - 1, &evidence)?;
+        }
+        prune(&c, "a", &p, cutoff + days * 86_400)?;
+        let remaining = rows(&c, "observations", "a", 3)?;
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|v| num(v, "at") >= cutoff));
+        assert_eq!(rows(&c, "observations", "b", 3)?.len(), 3);
+        for table in [
+            "incidents",
+            "user_decisions",
+            "baselines",
+            "behavior_profiles",
+        ] {
+            assert_eq!(last(&c, table, "a")?, evidence);
+        }
+    }
+    Ok(())
+}

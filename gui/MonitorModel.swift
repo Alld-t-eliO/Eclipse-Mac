@@ -12,32 +12,12 @@ enum MonitorAPI {
       bytes.append(Data("EAP1".utf8))
       ephemeral.withUnsafeBytes { bytes.append(contentsOf: $0) }
     }
+    guard JSONSerialization.isValidJSONObject(request), request["schema"] as? Int == 1,
+      request["op"] is String, request["identity"] == nil else { throw VaultFailure("Requête invalide.") }
     bytes.append(try JSONSerialization.data(withJSONObject: request))
-    guard bytes.count <= 16384, let exe = Bundle.main.url(forAuxiliaryExecutable: "eclipse-engine")
-    else { throw VaultFailure("Requête invalide.") }
-    let process = Process()
-    let input = Pipe()
-    let output = Pipe()
-    process.executableURL = exe
-    process.arguments = ["--adaptive"]
-    process.standardInput = input
-    process.standardOutput = output
-    process.standardError = FileHandle.nullDevice
-    try process.run()
-    try input.fileHandleForWriting.write(contentsOf: bytes)
-    try input.fileHandleForWriting.close()
-    var result = Data()
-    while let part = try output.fileHandleForReading.read(upToCount: 65536), !part.isEmpty {
-      if result.count + part.count > 4 * 1024 * 1024 {
-        process.terminate()
-        throw VaultFailure("Résultat trop volumineux.")
-      }
-      result.append(part)
-    }
-    process.waitUntilExit()
-    guard process.terminationStatus == 0 else {
-      throw VaultFailure("Moteur de supervision indisponible.")
-    }
+    // Finish the audit receipt even if the transfer task was just cancelled.
+    let receipt = request["op"] as? String == "report-outcome"
+    var result = try Backend.execute(["--adaptive"], input: bytes, auditReceipt: receipt)
     if let ephemeral {
       result = try AES.GCM.open(
         AES.GCM.SealedBox(combined: result), using: ephemeral, authenticating: Data("EAP1".utf8))
@@ -219,11 +199,14 @@ func monitorDate(_ value: Int?) -> String {
   @Published var message: String?
   private var generation = UUID()
   private var timer: Task<Void, Never>?
+  private var reading: Task<Data, Error>?
   private var transfer: Task<(ConfidentialReport?, [String]), Error>?
   private var timeout = 180
   func lock() {
     generation = UUID()
     timer?.cancel()
+    reading?.cancel()
+    reading = nil
     transfer?.cancel()
     transfer = nil
     report = nil
@@ -257,7 +240,11 @@ func monitorDate(_ value: Int?) -> String {
       defer { if ticket == generation { busy = false } }
       do {
         let request = payload
-        var data = try await Task.detached { try MonitorAPI.call(request) }.value
+        guard generation == ticket else { return }
+        let work = Task.detached { try MonitorAPI.call(request) }
+        if op == "read" || op == "audit" { reading = work }
+        defer { if generation == ticket { reading = nil } }
+        var data = try await work.value
         defer { data.resetBytes(in: data.indices) }
         guard generation == ticket else { return }
         var pendingReport: ConfidentialReport?

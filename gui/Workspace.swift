@@ -36,6 +36,15 @@ struct ScreenFrame: Decodable {
   var receipt: String? = nil
   var running: Bool { kind == "running" }
   var final: Bool { kind == "done" || kind == "error" }
+  static func decode(_ line: Data.SubSequence) throws -> Self {
+    guard line.first == 30, line.count <= EngineLimits.frame else { throw CocoaError(.fileReadCorruptFile) }
+    let frame = try JSONDecoder().decode(Self.self, from: line.dropFirst())
+    guard ["input", "pause", "menu", "review", "password", "running", "done", "error"].contains(frame.kind),
+      frame.lines.count <= 5000,
+      Set(frame.choices.map(\.key)).count == frame.choices.count
+    else { throw CocoaError(.fileReadCorruptFile) }
+    return frame
+  }
   static func failure(_ text: String) -> Self {
     Self(kind: "error", title: "", prompt: text, lines: [], choices: [])
   }
@@ -46,9 +55,9 @@ struct ScreenFrame: Decodable {
   private(set) var startedAt = Date()
   private(set) var previousOutput: [String] = []
   private let process = Process(), input = Pipe(), output = Pipe()
-  private var started = false
+  private var started = false, closed = false
   func start(_ action: WorkspaceAction) {
-    guard !started else { return }
+    guard !started && !closed else { return }
     started = true
     guard let exe = action.executable else {
       frame = .failure("Moteur introuvable")
@@ -67,12 +76,13 @@ struct ScreenFrame: Decodable {
       }
     }
     process.executableURL = exe
+    process.environment = EngineLimits.environment(ProcessInfo.processInfo.environment, terminal: false)
     process.arguments = action.args
     process.standardInput = input
     process.standardOutput = output
     process.standardError = FileHandle.nullDevice
     do { try process.run() } catch {
-      frame = .failure(error.localizedDescription)
+      frame = .failure("Impossible de démarrer le moteur.")
       return
     }
     let reader = output.fileHandleForReading
@@ -80,26 +90,28 @@ struct ScreenFrame: Decodable {
       do {
         var pending = Data()
         while true {
-          let bytes = reader.availableData
+          let bytes = try EngineLimits.readChunk(reader)
           if bytes.isEmpty { break }
           pending.append(bytes)
-          guard pending.count <= 16 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
+          guard pending.count <= EngineLimits.frame + EngineLimits.chunk else { throw CocoaError(.fileReadTooLarge) }
           while let end = pending.firstIndex(of: 10) {
             let line = pending[..<end]
-            if let marker = line.firstIndex(of: 30) {
-              let message = try JSONDecoder().decode(
-                ScreenFrame.self, from: line[line.index(after: marker)...])
-              await self?.receive(message)
-              if message.final { return }
-            }
+            let message = try ScreenFrame.decode(line)
+            await self?.receive(message)
+            if message.final { return }
             pending.removeSubrange(...end)
           }
+          guard pending.count <= EngineLimits.frame else { throw CocoaError(.fileReadTooLarge) }
         }
         await self?.receive(.failure("Le moteur s’est arrêté avant la fin de l’action."))
-      } catch { await self?.receive(.failure(error.localizedDescription)) }
+      } catch {
+        await self?.receive(.failure("Réponse du moteur interrompue ou invalide."))
+        try? reader.close()
+      }
     }
   }
   func receive(_ value: ScreenFrame) {
+    guard !closed, frame?.final != true else { return }
     if value.running {
       if frame?.running != true || frame?.title != value.title { startedAt = Date() }
     } else {
@@ -108,8 +120,8 @@ struct ScreenFrame: Decodable {
     frame = value
   }
   func answer(_ text: String) {
-    guard let frame, !frame.final, !frame.running, !text.contains("\n"), !text.contains("\r"),
-      text.utf8.count <= 4096
+    guard !closed, let frame, !frame.final, !frame.running, !text.contains("\n"), !text.contains("\r"),
+      !text.utf8.contains(0), text.utf8.count <= EngineLimits.answer
     else { return }
     previousOutput = frame.kind == "pause" ? frame.lines : []
     self.frame = nil
@@ -118,9 +130,19 @@ struct ScreenFrame: Decodable {
     }
   }
   func close() {
+    guard !closed else { return }
+    closed = true
+    frame = nil
+    previousOutput = []
     // EOF cancels pending prompts. Never submit an empty confirmation on close.
     try? input.fileHandleForWriting.close()
     try? output.fileHandleForReading.close()
+    // Allow cooperative cancellation and completion of an atomic write first.
+    if process.isRunning {
+      DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [process] in
+        EngineLimits.stop(process)
+      }
+    }
   }
 }
 
@@ -244,13 +266,22 @@ struct FormStep: View {
 @MainActor final class ConsoleState: ObservableObject, LocalProcessTerminalViewDelegate {
   @Published var result: String?
   weak var view: LocalProcessTerminalView?
+  func stop() {
+    guard let session = view else { return }
+    view = nil
+    session.processDelegate = nil
+    session.terminate()
+    session.clearScrollback()
+  }
   func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
   func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
   func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
   func processTerminated(source: TerminalView, exitCode: Int32?) {
+    guard source === view else { return }
     result = exitCode == 0 ? "Session terminée" : "Session interrompue ou en échec"
   }
   func processFailedToStart(source: TerminalView, error: LocalProcessError) {
+    guard source === view else { return }
     result = "Impossible de démarrer la console."
   }
 }
@@ -264,16 +295,15 @@ struct ConsolePane: NSViewRepresentable {
     view.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
     view.nativeBackgroundColor = NSColor(Ink.bg)
     view.nativeForegroundColor = NSColor(Ink.text)
+    view.changeScrollback(500)
     view.restrictSessionOutput()
     DispatchQueue.main.async {
+      guard state.view === view else { return }
       guard let exe = action.executable else {
         state.result = "Moteur absent"
         return
       }
-      var env = ProcessInfo.processInfo.environment
-      env["TERM"] = "xterm-256color"
-      env["COLORTERM"] = "truecolor"
-      env.removeValue(forKey: "ECLIPSE_LINE_INPUT")
+      let env = EngineLimits.environment(ProcessInfo.processInfo.environment, terminal: true)
       view.startProcess(
         executable: exe.path, args: action.args, environment: env.map { "\($0.key)=\($0.value)" },
         currentDirectory: NSHomeDirectory())
@@ -331,11 +361,15 @@ struct Workspace: View {
     .background(Ink.bg).foregroundStyle(Ink.text).buttonStyle(SignatureButton()).tint(Ink.cyan)
     .interactiveDismissDisabled()
     .onAppear { if !action.console { dialog.start(action) } }
-    .onDisappear { dialog.close() }
+    .onDisappear { console.stop(); dialog.close() }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+      console.stop()
+      dialog.close()
+    }
     .alert("Interrompre la session ?", isPresented: $stopping) {
       Button("Continuer", role: .cancel) {}
       Button("Interrompre", role: .destructive) {
-        console.view?.terminate()
+        console.stop()
         close()
       }
     } message: {
