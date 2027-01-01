@@ -1,4 +1,3 @@
-"""Desktop protocol tests. Never use a real profile or initiate a connection."""
 import json
 import os
 from pathlib import Path

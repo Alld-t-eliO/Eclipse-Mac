@@ -1,4 +1,3 @@
-"""Simulate stopped journal writes without touching the user's journal."""
 import json
 from pathlib import Path
 import subprocess

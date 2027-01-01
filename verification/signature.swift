@@ -64,6 +64,8 @@ let fixtureHome = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME
     try verifyProfile()
     try verifyNotes()
     try verifyVaultProtection()
+    try verifyReports()
+    try verifyTargets()
     let store = Store()
     let event = Record(
       title: "infra-list-begin", detail: "", status: "Début", tone: "", context: ["Profil · demo"])
@@ -100,7 +102,16 @@ let fixtureHome = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME
     rendered.frame = NSRect(x: 0, y: 0, width: 600, height: 300)
     rendered.layoutSubtreeIfNeeded()
     precondition(rendered.fittingSize.height > 50)
-    let data = try Backend.read()
+    let data: Snapshot
+    if ProcessInfo.processInfo.environment["SYNTHETIC_DASHBOARD"] == "1" {
+      let empty = GroupData(items: [], error: nil, at: nil, alerts: nil)
+      data = Snapshot(
+        monitor: nil, version: "fixture", host: "test", metrics: [20, 35, 90], history: [],
+        free: nil, settings: Preferences(theme: "default", panels: "all", layout: "auto"),
+        servers: empty, activity: empty, copies: empty, security: empty, docker: empty)
+    } else {
+      data = try Backend.read()
+    }
     store.samples = data.history + [data.metrics]
     store.snapshot = data
     store.updated = Date()
@@ -116,6 +127,25 @@ let fixtureHome = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME
       }
       precondition(predicate(), "Délai de dialogue dépassé ligne \(line)")
     }
+    let partial = Store()
+    var fixture = data
+    fixture.copies = GroupData(items: [], error: "fixture", at: nil, alerts: nil)
+    partial.snapshot = fixture
+    partial.page = .backups
+    partial.refreshVisible()
+    precondition(partial.busy)
+    partial.page = .servers
+    partial.page = .backups
+    waitFor { !partial.busy }
+    precondition(partial.snapshot?.copies.error == "fixture" && partial.visibleDate == nil)
+    partial.refreshVisible()
+    waitFor { !partial.busy }
+    precondition(
+      partial.failure == nil && partial.snapshot?.copies.error == nil && partial.visibleDate != nil)
+    partial.page = .notebooks
+    partial.refreshVisible()
+    precondition(!partial.busy && partial.visibleDate == nil)
+    print("Sections · retour tardif ignoré, lecture locale et page inactive OK")
     let dialogue = Dialogue()
     dialogue.start(WorkspaceAction(.settings))
     waitFor { dialogue.frame?.kind == "menu" }

@@ -1,4 +1,3 @@
-"""Portable, private preference imports and failure recovery in a disposable HOME."""
 import json
 import os
 from pathlib import Path
@@ -45,7 +44,6 @@ with tempfile.TemporaryDirectory() as tmp:
     linked.symlink_to(saved)
     run(f"i\n{linked}\n\n0\n", "--settings")
     assert config.read_bytes() == initial
-    # Close stdin before confirmation. No partial import should be published.
     run(f"i\n{saved}\n", "--settings")
     assert config.read_bytes() == initial
     run(f"i\n{saved}\nIMPORT\n\n0\n", "--settings")
@@ -57,7 +55,6 @@ with tempfile.TemporaryDirectory() as tmp:
     archived, = exports.glob("unreadable-*.json")
     assert archived.read_bytes() == b'{"truncated":'
     assert all(json.loads((app / f"{k}.json").read_text()) == v for k, v in legacy.items())
-    # Corrupted independent stores must not suppress healthy search results.
     (app / "infrastructure").mkdir()
     (app / "infrastructure/profiles.json").write_text("[")
     (root / "fixture-one.txt").write_text("local preview")

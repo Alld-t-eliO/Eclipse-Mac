@@ -1,4 +1,3 @@
-"""Exercise the actual Docker CLI against an isolated, read-only Unix socket fixture."""
 import json
 import os
 from pathlib import Path

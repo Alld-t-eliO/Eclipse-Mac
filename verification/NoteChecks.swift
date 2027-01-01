@@ -74,6 +74,23 @@ func verifyNotes() throws {
       fatalError("Opération inattendue")
     } catch {}
   }
+  do {
+    let dir = root.appendingPathComponent("async")
+    let store = try NoteVault(directory: dir) { _ in key }
+    let items = [Notebook("A"), Notebook("B")]
+    try store.save(items)
+    let editing = NoteSession()
+    editing.activate(store, items: items)
+    editing.edit("A1", id: items[0].id)
+    editing.checkpoint()
+    editing.select(items[1].id)
+    for i in 1...40 { editing.edit("B\(i)", id: items[1].id) }
+    editing.lock(background: true)
+    precondition(!editing.unlocked && editing.notes.isEmpty)
+    NoteSession.drain()
+    let persisted = try store.read()
+    precondition(persisted.map(\.text) == ["A1", "B40"])
+  }
   let session = NoteSession()
   do {
     let store = try open()
@@ -139,8 +156,22 @@ func verifyNotes() throws {
   do {
     let store = try open()
     session.activate(store, items: try store.read())
-    let a = try session.merge(parsed, legacy: true)
-    let b = try session.merge(NoteRecovery.legacy(legacy), legacy: true)
+    func importRows(_ rows: [Notebook]) throws -> Int {
+      var result: Result<Int, Error>?
+      Task { @MainActor in
+        do { result = .success(try await session.merge(rows, legacy: true)) } catch {
+          result = .failure(error)
+        }
+      }
+      let deadline = Date().addingTimeInterval(10)
+      while result == nil && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+      }
+      guard let result else { fatalError("Expiration de l’import") }
+      return try result.get()
+    }
+    let a = try importRows(parsed)
+    let b = try importRows(NoteRecovery.legacy(legacy))
     precondition(a == 1 && b == 0)
     migrated = session.notes
     session.lock()

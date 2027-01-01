@@ -1,4 +1,3 @@
-"""Non-destructive security regressions. Use only a disposable HOME."""
 import hashlib
 import io
 import json
@@ -25,7 +24,6 @@ def script(name, *args, **kwargs):
 with tempfile.TemporaryDirectory() as tmp:
     home = Path(tmp).resolve()
     env = dict(HOME=str(home), PATH="/usr/bin:/bin:/usr/sbin:/sbin")
-    # -G renders the effective OpenSSH policy locally and exits before connecting.
     for op in ("ssh", "sftp", "batch", "list"):
         plan = run(binary, "--remote-plan", op, "server.invalid", "demo", "2222", "", "")
         tool, *args = plan.decode().split("\0")
@@ -51,7 +49,6 @@ with tempfile.TemporaryDirectory() as tmp:
     out = home / "archives"
     preview = script("backup-eclipse-data", "--destination", out, "--dry-run")
     assert b".tar.gz.els" in preview and not out.exists()
-    # No Keychain in CI. A missing encryption binary must not publish a plaintext backup.
     script("backup-eclipse-data", "--destination", out, ok=False)
     assert not out.exists()
     archive = home / "legacy.tar.gz"

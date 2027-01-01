@@ -1,4 +1,3 @@
-"""Desktop receipts, separate verified history and scheduling. Temporary local jobs only."""
 import json
 from pathlib import Path
 import subprocess

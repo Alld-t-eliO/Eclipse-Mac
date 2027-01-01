@@ -1,4 +1,3 @@
-"""Local integration test of the SwiftUI data contract using a temporary HOME."""
 import json
 import os
 from pathlib import Path
@@ -19,6 +18,13 @@ with tempfile.TemporaryDirectory() as temp:
         return json.loads(run("--signature"))
 
     initial = read()
+    for name, fields in dict(system=["metrics","free"], profiles=["servers","docker"], servers=["servers","monitor"],
+                             copies=["copies"], activity=["activity"], security=["security"]).items():
+        part = json.loads(run("--signature-section", name))
+        assert part["schema"] == 1 and part["section"] == name
+        assert set(part["data"]) == set(fields)
+        for field in set(fields) - {"free", "metrics"}:
+            assert part["data"][field] == initial[field]
     assert len(initial["metrics"]) == 3 and not initial["history"]
     assert initial["activity"]["error"] and initial["security"]["error"]
     assert not initial["copies"]["items"] and not initial["servers"]["items"]
@@ -45,6 +51,7 @@ with tempfile.TemporaryDirectory() as temp:
     path.write_text(json.dumps(dict(created_at="2000-01-01T00:00:00Z",findings=entries)))
     path.chmod(0o600)
     findings = read()["security"]["items"]
+    assert findings[0]["diagnostic"]["source"] and result["activity"]["items"][0]["diagnostic"]["source"]
     assert len(findings)==130 and "secret-marker" not in str(findings)
     assert len(set(f["revision"] for f in findings))==130 and "8080" in findings[0]["evidence"]
     path.write_text(json.dumps(dict(created_at="2001-01-01T00:00:00Z",findings=entries)))
