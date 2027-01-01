@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# eclipse: description: Search for probable local secrets without printing secret values.
-# eclipse: tags: security, secrets, audit
-# eclipse: param: --path <folder> folder to scan, default current directory
-# eclipse: param: --limit <count> maximum findings, default 100
 
 set -euo pipefail
 

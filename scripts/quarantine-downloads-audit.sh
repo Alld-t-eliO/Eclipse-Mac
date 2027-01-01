@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# eclipse: description: List downloaded files that still have the macOS quarantine attribute.
-# eclipse: tags: security, quarantine, downloads
-# eclipse: param: --folder <folder> folder to inspect, default ~/Downloads
 
 set -euo pipefail
 

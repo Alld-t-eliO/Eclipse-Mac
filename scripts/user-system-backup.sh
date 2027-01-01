@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# eclipse: description: Create a local backup archive of the current user's main folders on the Desktop.
-# eclipse: tags: backup, mac, user-system
-# eclipse: param: --destination <folder> optional backup root, default ~/Desktop/backup
-# eclipse: param: --include-library include ~/Library except common cache folders
-# eclipse: param: --dry-run show what would be archived without creating the backup
-# eclipse: dry-run-required: true
 
 set -euo pipefail
 umask 077

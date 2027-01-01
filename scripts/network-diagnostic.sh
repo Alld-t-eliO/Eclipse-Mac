@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
-# eclipse: description: Check the default route, DNS and HTTPS connectivity without changing settings.
-# eclipse: tags: mac, network, diagnostic
-# eclipse: param: --host <hostname> DNS/HTTPS test host, default example.com
-# eclipse: param: --verbose show command details
-# eclipse: param: --help show what is tested
+
 set -euo pipefail
 TEST_HOST="example.com"
 VERBOSE=0

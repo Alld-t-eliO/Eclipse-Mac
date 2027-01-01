@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# eclipse: description: Clean common development cache folders in a project directory.
-# eclipse: tags: cleanup, dev, project
-# eclipse: param: --path <folder> project folder, default current directory
-# eclipse: param: --yes delete cache files
-# eclipse: param: --dry-run list cache files without deleting
-# eclipse: dry-run-required: true
 
 set -euo pipefail
 umask 077

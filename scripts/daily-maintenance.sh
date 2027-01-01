@@ -1,14 +1,9 @@
 #!/usr/bin/env bash
-# eclipse: description: Run a daily local maintenance pass with security checkup, light cleanup, and a summary report.
-# eclipse: tags: maintenance, backup, cleanup, security
-# eclipse: param: --security-checkup <path> optional security checkup script to run
-# eclipse: param: --destination <folder> report destination, default ~/Desktop/backup
-# eclipse: param: --apply remove light cleanup targets, otherwise report only
 
 set -euo pipefail
 umask 077
 
-DESTINATION="${HOME}/Desktop/backup"
+DESTINATION="${HOME}/Desktop/MaintenanceReports"
 SECURITY_CHECKUP="${ECLIPSE_SECURITY_CHECKUP:-}"
 APPLY=0
 

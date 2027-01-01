@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# eclipse: description: Back up only Eclipse local data, scripts, logs, memory, and recovery state.
-# eclipse: tags: backup, eclipse, recovery
-# eclipse: param: --destination <folder> backup destination, default ~/Desktop/backup
-# eclipse: param: --dry-run show included paths without creating an archive
-# eclipse: dry-run-required: true
 
 set -euo pipefail
 umask 077

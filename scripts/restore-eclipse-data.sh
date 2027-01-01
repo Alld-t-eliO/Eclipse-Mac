@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# eclipse: description: Restore an Eclipse data backup into a chosen local folder for review.
-# eclipse: tags: restore, eclipse, recovery
-# eclipse: param: --backup <archive.tar.gz> backup archive to restore
-# eclipse: param: --destination <folder> restore folder, default ~/Desktop/backup/eclipse-restore-<date>
-# eclipse: param: --yes confirm extraction
-# eclipse: param: --dry-run list archive content without extracting
-# eclipse: dry-run-required: true
 
 set -euo pipefail
 umask 077

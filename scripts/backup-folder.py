@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-# eclipse: description: Preview a folder backup; copy and verify contents with --apply.
-# eclipse: tags: mac, backup, files
-# eclipse: param: --source <folder> folder to back up (required)
-# eclipse: param: --destination <folder> backup parent folder (required)
-# eclipse: param: --dry-run preview only (also the default)
-# eclipse: param: --apply create a new backup and verify every copied file
-# eclipse: param: --verbose list all files
-"""Create a separate, verified folder backup; never overwrite an existing backup."""
-import argparse
+
 import tarfile
 import subprocess
 import os

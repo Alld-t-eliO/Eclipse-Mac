@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# eclipse: description: Inspect a DMG before opening it: signature, quarantine, size, checksum, and image info.
-# eclipse: tags: security, dmg, quarantine
-# eclipse: param: --file <path.dmg> DMG file to inspect
-# eclipse: param: --open open the DMG after inspection
 
 set -euo pipefail
 

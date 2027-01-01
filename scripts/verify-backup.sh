@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# eclipse: description: Verify that a .tar.gz backup is readable and list its content without extraction.
-# eclipse: tags: backup, verify, recovery
-# eclipse: param: --file <backup.tar.gz> backup archive to verify
-# eclipse: param: --limit <count> number of entries to list, default 120
 
 set -euo pipefail
 

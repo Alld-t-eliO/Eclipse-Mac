@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-# eclipse: description: Find large files without deleting anything.
-# eclipse: tags: mac, storage, files
-# eclipse: param: --path <folder> folder to inspect, default home
-# eclipse: param: --min-mb <number> minimum size in MiB, default 100
-# eclipse: param: --limit <count> maximum results, default 20
-# eclipse: param: --verbose show unreadable paths
-"""Read-only large-file inventory; symbolic links are not followed."""
+
 import argparse
 import heapq
 import os

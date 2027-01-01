@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-# eclipse: description: Preview a minimal troubleshooting report without usernames, IPs or process arguments.
-# eclipse: tags: mac, support, diagnostic
-# eclipse: param: --output <file> optional new Markdown report path
-# eclipse: param: --dry-run preview only (also the default)
-# eclipse: param: --apply write the report to --output; never overwrite
-# eclipse: param: --verbose explain fields intentionally excluded
-"""Minimal support report. Preview by default; review before sharing."""
+
 import argparse
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version

@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-# eclipse: description: Preview sorting Downloads into folders; use --apply to move files.
-# eclipse: tags: mac, files, organize
-# eclipse: param: --path <folder> folder to sort, default Downloads
-# eclipse: param: --dry-run preview only (also the default)
-# eclipse: param: --apply move the previewed kinds of files; never overwrite
-# eclipse: param: --min-age <minutes> ignore recent downloads, default 5
-# eclipse: param: --verbose show skipped files
-"""Sort top-level files into type folders. Preview by default; no overwriting."""
+
 import argparse
 import os
 from pathlib import Path

@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# eclipse: description: Keep only the newest local backup archives and remove older ones.
-# eclipse: tags: backup, cleanup, rotation
-# eclipse: param: --folder <folder> backup folder, default ~/Desktop/backup
-# eclipse: param: --keep <count> number of newest archives to keep, default 5
-# eclipse: param: --yes delete old backups
-# eclipse: param: --dry-run show old backups without deleting
-# eclipse: dry-run-required: true
 
 set -euo pipefail
 umask 077

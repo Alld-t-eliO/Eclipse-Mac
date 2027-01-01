@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-# eclipse: description: Find identical file contents; never delete duplicates.
-# eclipse: tags: mac, storage, duplicates
-# eclipse: param: --path <folder> folder to inspect, default Downloads
-# eclipse: param: --min-mb <number> minimum size in MiB, default 1
-# eclipse: param: --limit <count> maximum groups displayed, default 20
-# eclipse: param: --verbose show unreadable or changing files
-"""Read-only duplicate detection using file size and SHA-256 content hashes."""
+
 import argparse
 from collections import defaultdict
 import hashlib
