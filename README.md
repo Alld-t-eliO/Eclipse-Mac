@@ -1,18 +1,49 @@
-# Éclipse pour macOS
+# Eclipse pour macOS · 2.1.0-rc.3
 
-Éclipse est une console d’administration en Rust. Elle regroupe les mesures du Mac, les alertes, les sauvegardes chiffrées, les tâches locales et la gestion facultative de machines distantes via OpenSSH.
+Application SwiftUI et console Rust pour administrer un Mac et des machines autorisées via OpenSSH. Le centre de sécurité utilise des règles et des statistiques locales. La supervision est facultative. Cette édition est une candidate de test, sans service préconfiguré.
 
-## Démarrage
+## Compiler et lancer sans installation
 
-Utiliser une version récente de macOS, Rust stable avec Cargo, les outils de ligne de commande Xcode, Perl et Make. La première compilation télécharge les dépendances épinglées dans Cargo.lock et construit OpenSSL. Lancer les commandes depuis la racine du projet, sans sudo.
+Sur Apple Silicon avec macOS 14 ou ultérieur, utiliser les outils de développement Xcode récents, Rust stable, Python 3.9 ou ultérieur, Git, Perl et Make. La première préparation récupère les dépendances Cargo verrouillées et SwiftTerm épinglé. Travailler dans un dossier de compilation neuf, sans sudo.
 
 ```sh
-cargo run --locked --release
+cargo fetch --locked
+bash gui/build.sh
 ```
 
-Les flèches affichent les catégories. Entrée ouvre la sélection, Ctrl+P lance la recherche, Échap revient en arrière et 0 quitte l’accueil. Les opérations sensibles nécessitent Touch ID. Les machines distantes sont facultatives.
+Conserver séparément la dernière empreinte imprimée. Vérifier la provenance des sources avant compilation. Depuis la même copie de confiance, remplacer la valeur entre guillemets par cette empreinte de 64 caractères.
 
-Pour installer la commande utilisateur dans Zsh, exécuter `bash install-eclipse.sh` puis ouvrir un nouveau terminal et saisir `eclipse`. L’installateur compile le binaire, exécute les tests et ajuste le PATH dans le profil Zsh. La commande `bash install-eclipse.sh --rollback` restaure la version précédente si elle existe. La commande `bash install-eclipse.sh --uninstall` retire le lanceur et conserve les données.
+```sh
+MANIFEST="empreinte_du_manifeste"
+bash gui/install.sh --check "$MANIFEST" && open target/Eclipse.app
+target/release/eclipse --tui
+```
+
+## Installation facultative
+
+Sur un compte de test dédié sans ancienne installation, après les vérifications, fermer Eclipse et arrêter les planifications. Utiliser le même dossier et la même variable MANIFEST.
+
+```sh
+bash install-eclipse.sh &&
+bash gui/install.sh --install "$MANIFEST" &&
+bash gui/install.sh --status
+```
+
+La commande modifie le PATH de Zsh. La paire associe la commande locale au moteur embarqué. En cas de refus, conserver les fichiers et vérifier la compatibilité. Ne pas remplacer une édition existante à la main. Voir [les précautions et la reprise](SECURITE.md).
+
+**Anciennes notes** — Cette édition utilise un identifiant et un dossier de coffre distincts. Avant de changer d’édition, exporter les notes depuis l’ancienne application dans une archive chiffrée, puis vérifier leur restauration dans le nouveau coffre. Conserver les originaux. Les autres données locales peuvent partager des chemins entre éditions, d’où le compte de test séparé.
+
+## Bloc-notes privé
+
+Ouvre **Bloc-notes** sous Réglages et déverrouille le coffre avec Touch ID sur un Mac avec Secure Enclave. Cmd+N crée une note, Cmd+S enregistre et Cmd+L verrouille. Si Eclipse signale un brouillon chiffré uniquement en mémoire, garde l’application ouverte, libère de l’espace et déverrouille le coffre à nouveau.
+
+Le menu **…** propose l’import des anciennes notes JSONL, l’export chiffré et la restauration. Avant de modifier les empreintes ou de changer de Mac, crée une copie portable et conserve séparément sa phrase de récupération. Les anciennes notes JSONL restent en clair dans leur fichier d’origine. La console ne les lit plus. Ce coffre possède son propre identifiant de Trousseau. Pour transférer des notes entre deux éditions, utilise une copie portable.
+
+## Activité, sécurité et Docker
+
+Dans Activité, filtre les événements et ouvre une entrée pour consulter les détails. Les scripts et automatisations affichent leur progression et leur résultat. Les 100 derniers comptes rendus chiffrés sont conservés localement si le Trousseau et le stockage sont disponibles. Voir [les règles de récupération et de transfert des clés](SECURITE.md) avant d’utiliser `eclipse --protect-results`.
+
+Dans Sécurité, sélectionne un avertissement pour examiner les éléments concernés. Dans Docker, sélectionne le Mac ou un profil distant autorisé. Les commandes disponibles dépendent des droits et des services du système sélectionné.
 
 ## Sauvegardes et récupération
 
@@ -34,8 +65,10 @@ Les profils distants requièrent un hôte déjà approuvé. Vérifier son emprei
 cargo test --locked
 cargo build --locked --release
 bash native-check.sh
-./target/release/eclipse --snapshot-test
-./target/release/eclipse --restore-test
+python3 verification/execution.py
+python3 verification/security-test.py
+# Après compilation de l’application graphique
+bash verification/signature.sh
 ```
 
 Ces essais utilisent des données synthétiques. Les tests de confinement requièrent un terminal macOS autorisant la création d’un bac à sable. Ils ne valident pas le trousseau ou Touch ID du compte.

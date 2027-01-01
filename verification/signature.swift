@@ -61,6 +61,33 @@ let fixtureHome = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME
     try child.run()
     child.waitUntilExit()
     precondition(child.terminationStatus == 0)
+    let env = EngineLimits.environment([
+      "HOME": home, "TERM": "old", "ECLIPSE_LINE_INPUT": "1", "ECLIPSE_BIN": "private",
+      "ECLIPSE_INFRA_HOME": "/private", "AWS_SECRET_ACCESS_KEY": "fixture",
+      "BASH_ENV": "fixture", "DYLD_INSERT_LIBRARIES": "fixture"
+    ], terminal: true)
+    precondition(Set(env.keys) == Set(["HOME", "TERM", "COLORTERM", "PATH"]))
+    precondition((try? EngineLimits.budget(["--adaptive"], input: Data(count: 16385))) == nil)
+    precondition((try? EngineLimits.budget(["--inspect", "bad\narg"], input: nil)) == nil)
+    precondition((try? EngineLimits.budget(["--not-a-command"], input: nil)) == nil)
+    precondition((try? ScreenFrame.decode(Data([30, 123]))) == nil)
+    let invalid = Data([30]) + Data(#"{"kind":"other","title":"","prompt":"","lines":[],"choices":[]}"#.utf8)
+    precondition((try? ScreenFrame.decode(invalid)) == nil)
+    let closed = Dialogue()
+    closed.close()
+    closed.receive(.failure("late"))
+    precondition(closed.frame == nil)
+    print("IPC · limites, environnement terminal et trames tardives ou invalides OK")
+    let inspection = Inspection()
+    // No signed output exists in this temporary profile. Failure must precede Touch ID.
+    inspection.run(["result", String(repeating: "a", count: 64)])
+    inspection.hideReceipt()
+    inspection.result = InspectionResult(items: nil, text: "fixture", error: nil, token: nil, pid: nil)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+    precondition(inspection.result?.text == "fixture" && inspection.failure == nil)
+    inspection.hideReceipt()
+    precondition(inspection.result == nil && !inspection.busy && inspection.failure == nil)
+    print("Compte rendu · masquage et réponse périmée simulée OK")
     try verifyProfile()
     try verifyNotes()
     try verifyVaultProtection()
@@ -170,6 +197,16 @@ let fixtureHome = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME
     console.view?.send(txt: "\u{1b}")
     waitFor { console.result != nil }
     precondition(console.result == "Session terminée")
+    console.stop()
+    precondition(console.view == nil)
+    let interrupted = ConsoleState()
+    let second = NSHostingView(rootView: ConsolePane(action: WorkspaceAction(.infrastructure), state: interrupted))
+    terminalWindow.contentView = second
+    second.layoutSubtreeIfNeeded()
+    waitFor { interrupted.view != nil }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+    interrupted.stop()
+    precondition(interrupted.view == nil)
     print("Console embarquée OK")
     for width in [1120, 740] {
       let rect = NSRect(x: 0, y: 0, width: width, height: width == 740 ? 610 : 780)
