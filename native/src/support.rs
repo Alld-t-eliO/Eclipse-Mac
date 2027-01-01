@@ -138,10 +138,10 @@ pub fn load(p: &Path, default: Value) -> R<Value> {
     }
 }
 pub fn confirm(label: &str) -> R {
-    require(
-        crate::ask(&format!("Saisir {label} pour confirmer"))? == label,
-        "Annulé",
-    )
+    if crate::ask(&format!("Saisir {label} pour confirmer"))? != label {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Annulé"));
+    }
+    Ok(())
 }
 pub fn page(s: &str) -> R {
     crate::show_pages(
@@ -153,14 +153,46 @@ pub fn page(s: &str) -> R {
     )
 }
 pub fn stream(c: Command, input: &[u8], seconds: u64, sink: impl FnMut(&[u8]) -> R) -> R {
-    stream_status(c, input, seconds, sink, &mut None)
+    stream_status(c, input, seconds, sink, &mut None, false)
 }
-pub fn stream_status(
+pub fn stream_script(
+    c: Command,
+    seconds: u64,
+    sink: impl FnMut(&[u8]) -> R,
+    code: &mut Option<i32>,
+) -> R {
+    stream_status(c, &[], seconds, sink, code, true)
+}
+
+
+#[cfg(target_os = "macos")]
+fn script_finished(pid: u32) -> R<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    } != 0
+    {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    Ok(info.si_pid == pid as i32)
+}
+
+fn stream_status(
     mut c: Command,
     input: &[u8],
     seconds: u64,
     mut sink: impl FnMut(&[u8]) -> R,
     code: &mut Option<i32>,
+    script: bool,
 ) -> R {
     require(input.len() <= 4096, "Request too large")?;
     let mut child = c
@@ -203,20 +235,41 @@ pub fn stream_status(
                 "Délai dépassé. Vérifier l’état avant de réessayer",
             )?;
             crate::work::check()?;
-            match rx.recv_timeout(crate::work::wait_time(
-                deadline.saturating_duration_since(Instant::now()),
-            )) {
+            let wait = crate::work::wait_time(deadline.saturating_duration_since(Instant::now()));
+            match rx.recv_timeout(if script {
+                wait.min(Duration::from_millis(250))
+            } else {
+                wait
+            }) {
                 Ok(b) => {
                     let (buf, n) = b?;
                     sink(&buf[..n])?;
                     let _ = recycle.try_send(buf);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    #[cfg(target_os = "macos")]
+                    if script && script_finished(child.id())? {
+                        unsafe {
+                            libc::kill(-(child.id() as i32), libc::SIGKILL);
+                        }
+                    }
+                }
             }
         }
         loop {
             crate::work::check()?;
+            #[cfg(target_os = "macos")]
+            if script {
+                require(Instant::now() < deadline, "Délai de commande dépassé")?;
+                if !script_finished(child.id())? {
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+            }
             if let Some(s) = child.try_wait()? {
                 reaped = true;
                 *code = s.code();
@@ -227,7 +280,6 @@ pub fn stream_status(
         }
     })();
     if result.is_err() && !reaped {
-        // The child is group leader and still unreaped.
         unsafe {
             libc::kill(-(child.id() as i32), libc::SIGKILL);
         }

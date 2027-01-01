@@ -46,7 +46,10 @@ pub fn config() -> R {
             validate(k, x)?;
         }
     }
-    guard::unlock("Modifier les règles de stockage et d’alerte")?;
+    guard::unlock(
+        crate::authorization::Operation::StoragePolicy,
+        "Modifier les règles de stockage et d’alerte",
+    )?;
     audit::logged("policy", v.clone(), || {
         save(&infra().join("limits.json"), &v)
     })
@@ -230,7 +233,10 @@ pub fn review(p: &Profile) -> R {
     private(&dir)?;
     let paths = copies(&dir)?;
     let latest = paths.first().ok_or_else(|| err("Aucune copie"))?;
-    guard::unlock("Vérifier la dernière sauvegarde")?;
+    guard::unlock(
+        crate::authorization::Operation::BackupRead,
+        "Vérifier la dernière sauvegarde",
+    )?;
     let key = guard::key(false)?;
     audit::logged(
         "backup-verify",
@@ -253,7 +259,10 @@ pub fn review(p: &Profile) -> R {
             p.name
         ))? == format!("SUPPRIMER {}", p.name)
         {
-            guard::unlock("Supprimer la plus ancienne sauvegarde")?;
+            guard::unlock(
+                crate::authorization::Operation::BackupDelete,
+                "Supprimer la plus ancienne sauvegarde",
+            )?;
             crate::network::current(p)?;
             require(copies(&dir)? == paths, "Liste modifiée")?;
             audit::logged(
@@ -411,7 +420,10 @@ const MAGIC: &[u8] = b"ECLIPSE-RESCUE-1\n";
 pub(crate) fn kit(create: bool, local: bool) -> R<Zeroizing<Vec<u8>>> {
     let p = path(&ask("Chemin du kit de secours")?)?;
     if create {
-        guard::unlock("Créer un kit de secours")?;
+        guard::unlock(
+            crate::authorization::Operation::RecoveryKit,
+            "Créer un kit de secours",
+        )?;
     }
     let pass = Zeroizing::new(crate::cockpit::shell::password("Phrase secrète · ")?);
     require(!pass.is_empty(), "Mot de passe vide")?;
@@ -491,7 +503,10 @@ pub fn export() -> R {
     let key = if choice == "2" {
         kit(false, false)?
     } else {
-        guard::unlock("Exporter l’archive en clair")?;
+        guard::unlock(
+            crate::authorization::Operation::BackupExport,
+            "Exporter l’archive en clair",
+        )?;
         guard::key(false)?
     };
     crate::notices::track(

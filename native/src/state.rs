@@ -1,4 +1,3 @@
-//! Read the existing registries and cached profile metrics.
 use crate::term::safe;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -89,7 +88,6 @@ pub(crate) fn ascii_string(s: &str) -> String {
     out
 }
 pub(crate) fn revision(v: &Value) -> io::Result<String> {
-    // Match Profile.tag including json.dumps spacing, field defaults and ASCII escaping.
     let mut pairs = Vec::new();
     for (field, default) in [
         ("folder", ""),
@@ -257,7 +255,12 @@ pub(crate) fn count(report: &Value) -> usize {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|f| matches!(text(&f["level"]), "WARNING" | "ERROR" | "CRITICAL"))
+        .filter(|f| {
+            matches!(
+                text(&f["level"]),
+                "REVIEW" | "WARNING" | "ERROR" | "CRITICAL"
+            )
+        })
         .count()
 }
 fn same_scope(a: &Value, b: &Value) -> bool {
@@ -292,7 +295,6 @@ pub fn overview() -> (Vec<String>, Vec<String>) {
             }
             Some((p.symlink_metadata().ok()?.modified().ok()?, p))
         });
-    // Keep only the newest 20 paths, with the path as a stable tie breaker.
     let mut paths = std::collections::BinaryHeap::with_capacity(21);
     for entry in candidates {
         paths.push(std::cmp::Reverse(entry));
@@ -300,12 +302,17 @@ pub fn overview() -> (Vec<String>, Vec<String>) {
             paths.pop();
         }
     }
-    let mut reports = paths
+    let legacy = paths
         .into_sorted_vec()
         .into_iter()
         .map(|r| r.0)
         .filter_map(|(_, p)| json(&p).ok())
         .filter(|r| r["findings"].is_array());
+    let Ok(scans) = crate::adaptive::scans(2) else {
+        alerts.push("Historique chiffré indisponible · contrôle impossible".into());
+        return (alerts, changes);
+    };
+    let mut reports = scans.into_iter().chain(legacy);
     if let Some(last) = reports.next() {
         alerts.push(safe(&format!(
             "Dernière analyse · {} · {} alertes",

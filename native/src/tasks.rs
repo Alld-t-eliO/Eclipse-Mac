@@ -114,7 +114,10 @@ pub fn script(name: &str, args: &[String], run_it: bool) -> R<String> {
     )?;
     crate::display_pages(&preview.replace('\t', "    "), true)?;
     confirm(name)?;
-    guard::unlock(&format!("Execute {name}"))?;
+    guard::unlock(
+        crate::authorization::Operation::Script,
+        &format!("Execute {name}"),
+    )?;
     let execute = |test: bool| -> R<String> {
         if imported {
             let (current_file, current_body, current_dry) = source(name)?;
@@ -174,12 +177,18 @@ pub fn scripts_menu() -> R {
                 &state::digest(&body)[..12],
                 src.extension().unwrap().to_string_lossy()
             );
-            guard::unlock("Enregistrer le script local")?;
+            guard::unlock(
+                crate::authorization::Operation::Registry,
+                "Enregistrer le script local",
+            )?;
             write(&scripts().join(&dest), &body)?;
             rows.push(json!({"name":name,"path":dest,"added_at":now(),"sha256":state::digest(&body),"description":ask("Description")?}));
         } else {
             confirm(&name)?;
-            guard::unlock("Retirer le script du registre")?;
+            guard::unlock(
+                crate::authorization::Operation::Registry,
+                "Retirer le script du registre",
+            )?;
             rows.retain(|v| v["name"] != name);
         }
         return audit::logged(
@@ -283,7 +292,10 @@ pub fn plugins() -> R {
         return Ok(());
     };
     confirm(&n)?;
-    guard::unlock("Modifier le manifeste de l’extension")?;
+    guard::unlock(
+        crate::authorization::Operation::Extension,
+        "Modifier le manifeste de l’extension",
+    )?;
     audit::logged("plugin", json!({"origin":"interactive","name":n}), || {
         save(&root.join(n).join("plugin.json"), &v)
     })
@@ -297,6 +309,20 @@ fn scheduled(v: &Value) -> R<String> {
                 .into_iter()
                 .find(|x| x.name == *name && x.tag == *rev)
                 .ok_or_else(|| err("Révision modifiée"))?;
+            let operation = match *op {
+                "status" => "probe",
+                "containers" => "list",
+                "backup" => "backup",
+                "volumes" => "volumes",
+                _ => return Err(err("Action planifiée refusée")),
+            };
+            require(
+                crate::authorization::autonomous(
+                    p.raw["role"].as_str().unwrap_or("monitor"),
+                    operation,
+                ),
+                "Action planifiée refusée",
+            )?;
             match *op {
                 "status" => crate::network::scheduled_status(&p),
                 "volumes" => crate::network::request(&p, "volumes", &[]),
@@ -362,7 +388,6 @@ pub fn remaining(v: &Value) -> Option<i64> {
 pub(crate) fn due(v: &Value) -> bool {
     remaining(v).is_some_and(|s| s <= 0)
 }
-// Each job may have one prerequisite. Validate the entire graph before running anything.
 fn plan(rows: &[Value]) -> R<Vec<(usize, Option<usize>)>> {
     let mut ids = BTreeMap::new();
     for (i, v) in rows.iter().enumerate() {
@@ -437,12 +462,20 @@ fn job_details(v: &Value, manual: bool) -> Value {
         "scripts" => ("Aperçu sans exécution", None),
         _ => ("Commande non reconnue", None),
     };
-    json!({"job":text(&v["name"]),"action":action,"profile":profile.filter(|s|valid(s)),"origin":if manual{"interactive"}else{"scheduler"},"mode":if manual{"Manuel"}else{"Planifié"}})
+    let revision = match text(&cmd[0]) {
+        "infra" => cmd[4].as_str(),
+        "verify-backup" => cmd[2].as_str(),
+        _ => None,
+    };
+    json!({"job":text(&v["name"]),"revision":revision,"action":action,"profile":profile.filter(|s|valid(s)),"origin":if manual{"interactive"}else{"scheduler"},"mode":if manual{"Manuel"}else{"Planifié"}})
 }
 fn execute(name: Option<&str>, preview: bool) -> R<String> {
     let file = jobs();
     let _guard = if preview { None } else { Some(lock(&file)?) };
     let mut items = load(&file, json!([]))?;
+    let agent = std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--scheduled-tick");
     let rows = items.as_array().ok_or_else(|| err("Registre invalide"))?;
     let order = plan(rows)?;
     let mut success = vec![false; rows.len()];
@@ -471,8 +504,21 @@ fn execute(name: Option<&str>, preview: bool) -> R<String> {
             lines.push(label);
             continue;
         }
+        crate::work::check()?;
+        if agent {
+            crate::scheduler::still_enabled()?;
+        }
+        require(
+            load(&file, json!(null))? == items,
+            "Registre modifié, relire les tâches",
+        )?;
         let title = format!("{} · {}", label, text(&details["action"]));
-        let result = crate::execution::run("job", &title, details, |_| scheduled(v));
+        let result = crate::execution::run("job", &title, details, |_| scheduled(&items[i]));
+        require(
+            load(&file, json!(null))? == items,
+            "Registre modifié pendant la tâche. Vérifier le journal avant de relancer",
+        )?;
+        let v = &mut items[i];
         success[i] = result.is_ok();
         errors |= result.is_err();
         outcome(v, success[i], &now());
@@ -627,7 +673,10 @@ pub fn automations(profile: Option<&Profile>) -> R {
         }
     }
     plan(rows)?;
-    guard::unlock("Modifier la planification")?;
+    guard::unlock(
+        crate::authorization::Operation::Schedule,
+        "Modifier la planification",
+    )?;
     let _l = lock(&file)?;
     require(
         load(&file, json!([]))? == initial,

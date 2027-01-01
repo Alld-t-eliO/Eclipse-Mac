@@ -74,6 +74,79 @@ fn isolated_batch_and_unchanged_commit() -> R {
     })
 }
 
+#[test]
+fn revoked_while_offline_then_reauthorized() -> R {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().canonicalize()?.join("store");
+    private(&dir)?;
+    let registry = TestRegistry::default();
+    let key = [42; 32];
+    let enabled = Policy {
+        enabled: true,
+        ..Policy::default()
+    };
+    let a = "intermittent";
+    let stale = checked(&dir, &key, true, &registry, None, |c| {
+        put(c, "monitoring_settings", a, "current", 1, &json!(enabled))?;
+        let plan = cycle::Plan::read(c, a, false)?;
+        agent::publish_one(
+            c,
+            cycle::Reading {
+                plan,
+                at: 400,
+                sample: None,
+                failure: Some("indisponible"),
+            },
+        )?;
+        cycle::Plan::read(c, a, false)
+    })?;
+    checked(&dir, &key, true, &registry, None, |c| {
+        put(
+            c,
+            "monitoring_settings",
+            a,
+            "current",
+            401,
+            &json!(Policy::default()),
+        )?;
+        let rejected = agent::publish_one(
+            c,
+            cycle::Reading {
+                plan: stale,
+                at: 1600,
+                sample: Some(collect::Sample::default()),
+                failure: None,
+            },
+        );
+        assert_eq!(Issue::from_error(&rejected.unwrap_err()), Issue::Stale);
+        assert_eq!(last(c, "assets", a)?["attempt"], 400);
+        put(
+            c,
+            "monitoring_settings",
+            a,
+            "current",
+            1800,
+            &json!(enabled),
+        )?;
+        let plan = cycle::Plan::read(c, a, false)?;
+        agent::publish_one(
+            c,
+            cycle::Reading {
+                plan,
+                at: 2400,
+                sample: Some(collect::Sample::default()),
+                failure: None,
+            },
+        )?;
+        Ok(())
+    })?;
+    checked(&dir, &key, false, &registry, None, |c| {
+        assert_eq!(last(c, "assets", a)?["attempt"], 2400);
+        assert!(last(c, "assets", "other")?.is_null());
+        Ok(())
+    })
+}
+
 // Replay the two transaction shapes with identical sealed fixtures. No OS services.
 #[test]
 fn publication_cost() -> R {

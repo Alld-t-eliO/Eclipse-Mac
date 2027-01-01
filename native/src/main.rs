@@ -1,15 +1,17 @@
-//! Native terminal console. No shell expansion, network credentials or secret cache.
 macro_rules! ui_line {
     ($($arg:tt)*) => { crate::cockpit::shell::line(format_args!($($arg)*)) }
 }
+mod adaptive;
 mod admin;
 mod audit;
+mod authorization;
 mod batch;
 mod bundled;
 mod cockpit;
 mod comparison;
 mod dashboard;
 mod desktop;
+mod diagnostics;
 mod doctor;
 mod execution;
 mod explorer;
@@ -110,6 +112,26 @@ fn display_pages(text: &str, review: bool) -> Result<()> {
     finish()
 }
 
+fn needs_terminal(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["--health"
+            | "--infrastructure"
+            | "--protection"
+            | "--settings"
+            | "--search"
+            | "--explorer"
+            | "--maintenance"
+            | "--diagnostics"
+            | "--compare-copies"
+            | "--journal"
+            | "--notifications"
+            | "--backups"
+            | "--metrics"
+            | "--process-manager"
+            | "--schedule"]
+    )
+}
 fn main() -> Result<()> {
     unsafe {
         libc::umask(0o077);
@@ -118,6 +140,16 @@ fn main() -> Result<()> {
         state::home().is_absolute(),
         "HOME doit être un chemin absolu",
     )?;
+    #[cfg(target_os = "macos")]
+    {
+        let home = state::home();
+        let executable = std::env::current_exe()?;
+        if executable == scheduler::installed()
+            || executable == home.join("Applications/Eclipse.app/Contents/MacOS/eclipse-engine")
+        {
+            scheduler::deployment_ready(&home.join(".local/share/eclipse-native"))?;
+        }
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--version") {
         println!("Eclipse {}", env!("CARGO_PKG_VERSION"));
@@ -151,6 +183,7 @@ fn main() -> Result<()> {
             && std::env::current_exe().is_ok_and(|p| p == installed)
             && app.join("Contents/MacOS/Eclipse").is_file();
         if automatic || args == ["--gui"] {
+            scheduler::verify_pair()?;
             return support::require(
                 std::process::Command::new("/usr/bin/open")
                     .arg(app)
@@ -161,24 +194,7 @@ fn main() -> Result<()> {
         }
     }
     let words: Vec<_> = args.iter().map(String::as_str).collect();
-    let _session = if matches!(
-        words.as_slice(),
-        ["--health"
-            | "--infrastructure"
-            | "--protection"
-            | "--settings"
-            | "--search"
-            | "--explorer"
-            | "--maintenance"
-            | "--diagnostics"
-            | "--compare-copies"
-            | "--journal"
-            | "--notifications"
-            | "--backups"
-            | "--metrics"
-            | "--process-manager"
-            | "--schedule"]
-    ) {
+    let _session = if needs_terminal(&words) {
         cockpit::shell::enter()?
     } else {
         None
@@ -275,6 +291,13 @@ fn main() -> Result<()> {
         ["--desktop", op, tag] => return desktop::run(op, Some(tag)),
         ["--desktop-console", op, tag] => return desktop::console(op, tag),
         ["--inspect", rest @ ..] => return inspection::dispatch(rest),
+        ["--adaptive"] => return adaptive::dispatch(),
+        ["--monitor-tick"] => return adaptive::tick(),
+        ["--security-center"] => {
+            println!("{}", adaptive::summary()?);
+            return Ok(());
+        }
+        ["--signature-section", section] => return signature::partial(section),
         ["--signature"] => return signature::overview(),
         ["--signature-theme", theme] => {
             return preferences::change(|s| s.theme = theme.to_string())
@@ -285,7 +308,9 @@ fn main() -> Result<()> {
         ["--support-report"] => return health::export_current(),
         ["--settings"] => return preferences::open(),
         ["--search"] => return search::open(),
-        ["--touch-id-check"] => return guard::unlock("Vérifier Touch ID"),
+        ["--touch-id-check"] => {
+            return guard::unlock(crate::authorization::Operation::Check, "Vérifier Touch ID")
+        }
         ["--restore-test"] => {
             println!(
                 "{}",
@@ -365,7 +390,7 @@ fn main() -> Result<()> {
     let mut alerts = false;
     loop {
         print!(
-            "\x1b[2J\x1b[H\x1b[1;36m ECLIPSE 2.0 // CENTRE DE CONTRÔLE   ·   Rust CLI\x1b[0m\n\n"
+            "\x1b[2J\x1b[H\x1b[1;36m ECLIPSE 2.1 RC3 // CENTRE DE CONTRÔLE   ·   By Aegon\x1b[0m\n\n"
         );
         if let Some(rows) = &table {
             println!("{}", fleet::render(rows, alerts));

@@ -1,5 +1,3 @@
-//! Prepare a fresh process for each invocation, including the optional trial run.
-//! Imported code must only run through the system sandbox. Never retry unsandboxed.
 use crate::{state, support::*};
 use std::{
     io::Write,
@@ -61,7 +59,8 @@ fn isolated(program: &str, root: &Path) -> R<Command> {
         .arg(exe)
         .current_dir(root);
     if runtime == "node" {
-        c.arg("--openssl-config=/dev/null");
+        c.arg("--openssl-config=/dev/null")
+            .arg("--max-old-space-size=256");
     }
     Ok(c)
 }
@@ -95,14 +94,14 @@ fn command(file: &str, root: &Path, imported: bool) -> R<Command> {
         }
         _ => {}
     }
-    // Compute the limits in the parent. Never relax a limit inherited from it.
     let mut limits = Vec::new();
     for (resource, cap) in [
         (libc::RLIMIT_CORE, 0),
         (libc::RLIMIT_NOFILE, 256),
         (libc::RLIMIT_CPU, 300),
+        (libc::RLIMIT_FSIZE, 32 * 1024 * 1024),
     ] {
-        if !imported && resource != libc::RLIMIT_CORE {
+        if !imported && !matches!(resource, libc::RLIMIT_CORE | libc::RLIMIT_CPU) {
             continue;
         }
         let mut limit = libc::rlimit {
@@ -116,7 +115,6 @@ fn command(file: &str, root: &Path, imported: bool) -> R<Command> {
         limit.rlim_cur = limit.rlim_cur.min(limit.rlim_max);
         limits.push((resource, limit));
     }
-    // SAFETY: between fork and exec only use precomputed data and libc operations.
     unsafe {
         c.pre_exec(move || {
             libc::umask(0o077);
@@ -170,7 +168,6 @@ pub fn execute_traced(
         cmd.arg("--dry-run");
     }
     let result = if let Some(trace) = trace {
-        // Merge diagnostics into the same bounded pipe, preserving write order.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::dup2(libc::STDOUT_FILENO, libc::STDERR_FILENO) < 0 {
@@ -180,11 +177,25 @@ pub fn execute_traced(
             });
         }
         let mut code = None;
-        let result = stream_status(cmd, &[], 300, |chunk| trace.push(chunk), &mut code);
+        let result = stream_script(cmd, 300, |chunk| trace.push(chunk), &mut code);
         trace.code = code;
         result.map(|_| String::from_utf8_lossy(&trace.bytes).into_owned())
     } else {
-        capture(cmd, &[], 300)
+        let mut data = Vec::new();
+        stream_script(
+            cmd,
+            300,
+            |chunk| {
+                require(
+                    data.len() + chunk.len() <= crate::LIMIT as usize,
+                    "La sortie dépasse 1 Mio",
+                )?;
+                data.extend_from_slice(chunk);
+                Ok(())
+            },
+            &mut None,
+        )
+        .map(|_| String::from_utf8_lossy(&data).into_owned())
     };
     temp.close()?;
     result
@@ -197,6 +208,61 @@ mod tests {
     #[test]
     fn refuses_unsupported_isolation() {
         assert!(command("test.sh", Path::new("/test"), true).is_err());
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn script_group_reaped_after_exit() {
+        for (code, redirect) in [(0, ">/dev/null"), (1, ">/dev/null"), (0, "")] {
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                "-c",
+                &format!("/bin/sleep 8 {redirect} 2>&1 & echo $!; exit {code}"),
+            ]);
+            let mut pid = Vec::new();
+            let mut status = None;
+            let result = stream_script(
+                command,
+                2,
+                |data| {
+                    pid.extend_from_slice(data);
+                    Ok(())
+                },
+                &mut status,
+            );
+            assert_eq!(status, Some(code));
+            assert_eq!(result.is_ok(), code == 0);
+            let pid: i32 = String::from_utf8(pid).unwrap().trim().parse().unwrap();
+            assert!(pid > 1);
+            let gone = || {
+                (unsafe { libc::kill(pid, 0) }) == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            };
+            for _ in 0..100 {
+                if gone() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(gone());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn import_limits() {
+        let limits = execute(
+            "limits.sh",
+            b"ulimit -t; ulimit -n; ulimit -f; ulimit -c",
+            &[],
+            true,
+            false,
+        )
+        .unwrap();
+        let values = limits
+            .lines()
+            .map(|x| x.parse::<usize>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(values.len(), 4);
+        assert!(values[0] <= 300 && values[1] <= 256 && values[2] <= 65536 && values[3] == 0);
     }
     #[cfg(target_os = "macos")]
     #[test]

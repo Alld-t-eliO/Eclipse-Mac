@@ -1,4 +1,3 @@
-//! The outer session owns the alternate screen. Individual views only borrow raw input.
 use super::*;
 use std::cell::RefCell;
 
@@ -233,7 +232,6 @@ impl Page {
     }
 }
 
-// Keep sensitive input out of Page and Ratatui's diff buffers.
 pub fn password(prompt: &str) -> R<String> {
     if crate::desktop::active() {
         return crate::desktop::input("password", prompt, &[]);

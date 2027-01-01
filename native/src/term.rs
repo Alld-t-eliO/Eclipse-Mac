@@ -1,4 +1,3 @@
-//! Original Eclipse palette and menu keys, with a line-oriented fallback.
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     terminal,
@@ -218,8 +217,7 @@ pub fn show(menu: &Menu, panel: &[String]) {
         println!("  {}", safe(line));
     }
 }
-// Keep the report printed above the menu visible. An inline buffer avoids
-// terminal cursor-position queries, including over SSH and pseudo-terminals.
+
 pub fn choose(menu: &Menu) -> io::Result<String> {
     if crate::desktop::active() {
         return crate::desktop::input("menu", "", menu);

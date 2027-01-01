@@ -58,6 +58,7 @@ fn archive_using(
     check_dir(dir)?;
     let _lock = lock(&dir.join("archive"))?;
     let marker = dir.join("key-v2.id");
+    require(!marker.is_symlink(), "Empreinte de clé liée")?;
     let first = !marker.try_exists()?;
     if first {
         // Never silently initialize a replacement key after loss of the pin.
@@ -72,6 +73,7 @@ fn archive_using(
         }
     }
     let secret = load(first)?;
+    require(secret.len() == 32, "Clé de résultat incompatible")?;
     let fingerprint = state::digest(&secret);
     if first {
         write(&marker, fingerprint.as_bytes())?;
@@ -161,6 +163,18 @@ pub fn replay(id: &str) -> R<Value> {
     require(!found.is_empty(), "Exécution absente du journal vérifié")?;
     let dir = folder();
     let bytes = read_blob(&dir, id)?;
+    // Validate the signed reference and immutable ciphertext before prompting.
+    guard::unlock(
+        crate::authorization::Operation::ResultRead,
+        "Lire ce compte rendu d’exécution",
+    )?;
+    audit::logged(
+        "result-read",
+        json!({"origin":"interactive","asset":id}),
+        || read_result(&dir, &bytes),
+    )
+}
+fn read_result(dir: &Path, bytes: &[u8]) -> R<Value> {
     let legacy = !bytes.starts_with(V2);
     let file = dir.join("output.key");
     let old = legacy && file.try_exists()?;
@@ -169,12 +183,18 @@ pub fn replay(id: &str) -> R<Value> {
     } else {
         guard::result_key(legacy, false, None, true)?
     };
+    if !legacy {
+        require(
+            private_bytes(&dir.join("key-v2.id"))? == state::digest(&secret).as_bytes(),
+            "Clé du Trousseau différente",
+        )?;
+    }
     let warning = if old {
         "Ancienne clé sur disque · lance eclipse --protect-results pour la transférer au Trousseau.\n\n"
     } else {
         ""
     };
-    Ok(json!({"text":format!("{warning}{}",decrypt(&bytes,&secret)?)}))
+    Ok(json!({"text":format!("{warning}{}",decrypt(bytes,&secret)?)}))
 }
 pub fn protect_legacy() -> R {
     let dir = folder();
@@ -183,7 +203,10 @@ pub fn protect_legacy() -> R {
     let file = dir.join("output.key");
     let key = audit::key_file(&file)?;
     confirm("TRANSFÉRER ET RETIRER output.key")?;
-    guard::unlock("Transférer et retirer l’ancienne clé locale des résultats")?;
+    guard::unlock(
+        crate::authorization::Operation::MigrateResults,
+        "Transférer et retirer l’ancienne clé locale des résultats",
+    )?;
     let stored = guard::result_key(true, true, Some(&key), true)?;
     let verified = guard::result_key(true, false, None, true)?;
     require(
@@ -302,6 +325,7 @@ pub fn run(
         }
     }
     desktop::receipt(&report);
+    details["outcome"] = json!(audit::outcome(&result));
     audit::record(event, result.is_ok(), details)
         .map_err(|_| err("Échec de journalisation finale. Vérifier l’état avant de réessayer"))?;
     result
@@ -309,6 +333,13 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_key_never_creates_pin_or_result() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap().join("results");
+        assert!(archive_using(&dir, "synthetic", |_| Ok(Zeroizing::new(vec![1; 31]))).is_err());
+        assert!(!dir.join("key-v2.id").exists());
+    }
     #[test]
     fn key_denial_and_rotation_do_not_replace_results() {
         let temp = tempfile::tempdir().unwrap();

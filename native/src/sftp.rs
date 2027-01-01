@@ -1,4 +1,3 @@
-//! Managed transfers. The interactive OpenSSH terminal is independent of this path.
 use crate::{files, network::folder, support::*, term::safe};
 use std::{
     fs::{self, Metadata, Permissions},
@@ -63,7 +62,6 @@ impl Upload {
             .tempdir()?;
         let copy = tmp.path().join("payload");
         files::copy_checked(&self.source, &self.expected, &copy, &mut [0; 65536])?;
-        // Reserve a new directory. Do not retry or remove remote data on ambiguous failures.
         let partial = format!(
             "{}/{}",
             self.directory,
@@ -89,7 +87,12 @@ impl Upload {
         Ok(self.target.clone())
     }
 }
-pub fn receive(mut cmd: Command, src: &str, dir: &Path) -> R<String> {
+pub fn receive(
+    mut cmd: Command,
+    src: &str,
+    dir: &Path,
+    revalidate: impl FnOnce() -> R,
+) -> R<String> {
     let src = folder(src)?;
     let name = src.rsplit('/').next().ok_or_else(|| err("Nom absent"))?;
     let tmp = tempfile::Builder::new()
@@ -107,6 +110,7 @@ pub fn receive(mut cmd: Command, src: &str, dir: &Path) -> R<String> {
     fs::set_permissions(&payload, Permissions::from_mode(0o600))?;
     regular_input(&payload)?.sync_all()?;
     crate::work::check()?;
+    revalidate()?;
     if name != "payload" {
         files::rename_new(&payload, &tmp.path().join(name))?;
     }
@@ -140,11 +144,20 @@ mod tests {
         assert!(Upload::inspect(file, "/data").is_err());
     }
     #[test]
+    fn revoked_profile_discards_completed_download() {
+        let t = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "cat >/dev/null; echo done > payload"]);
+        let result = receive(cmd, "/data/report", t.path(), || Err(err("profil révoqué")));
+        assert_eq!(result.unwrap_err().to_string(), "profil révoqué");
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 0);
+    }
+    #[test]
     fn interrupted_receive_removes_partial() {
         let t = tempfile::tempdir().unwrap();
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "cat >/dev/null; echo partial > payload; exit 1"]);
-        assert!(receive(cmd, "/data/report", t.path()).is_err());
+        assert!(receive(cmd, "/data/report", t.path(), || Ok(())).is_err());
         assert_eq!(fs::read_dir(t.path()).unwrap().count(), 0);
     }
     #[cfg(target_os = "macos")]
@@ -160,7 +173,7 @@ mod tests {
         assert_eq!(fs::read_dir(&remote).unwrap().count(), 1);
         assert!(plan.send(local(), || Ok(())).is_err());
         fs::set_permissions(&target, Permissions::from_mode(0o755)).unwrap();
-        let result = receive(local(), &target, &root).unwrap();
+        let result = receive(local(), &target, &root, || Ok(())).unwrap();
         assert_eq!(fs::read(&result).unwrap(), b"fixture");
         assert_eq!(fs::metadata(result).unwrap().mode() & 0o777, 0o600);
     }

@@ -1,4 +1,3 @@
-//! Filtered desktop projection. Never send profile credentials or raw audit rows.
 use crate::{audit, dashboard, files, local, preferences, security, state, support::*, term::safe};
 use serde_json::{json, Value};
 use std::fs;
@@ -13,6 +12,7 @@ fn section(rows: R<Vec<Value>>) -> Value {
     }
 }
 fn servers() -> R<Vec<Value>> {
+    let hosts = crate::adaptive::host_revision().ok();
     Ok(state::profiles()?
         .iter()
         .map(|p| {
@@ -29,6 +29,9 @@ fn servers() -> R<Vec<Value>> {
             };
             let mut item = row(&p.name, &p.state, status, tone);
             item["revision"] = json!(p.tag);
+            item["target"] = json!(hosts
+                .as_deref()
+                .map(|rev| crate::adaptive::identity(p, rev)));
             item["role"] = json!(p.raw["role"].as_str().unwrap_or("monitor"));
             item["port"] = json!(p.raw["port"].as_u64().unwrap_or(22));
             item["metrics"] = json!(p.sample);
@@ -44,6 +47,11 @@ fn activity() -> R<Vec<Value>> {
             e
         }
     })?;
+    let profiles = if entries.iter().any(|e| e.revision.is_some()) {
+        state::read_profiles(false).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     Ok(entries
         .iter()
         .map(|e| {
@@ -54,7 +62,20 @@ fn activity() -> R<Vec<Value>> {
                 _ => ("Inconnu", ""),
             };
             let mut item = row(&e.event, &e.at, status, tone);
-            item["context"] = json!(e.context);
+            let mut context = e.context.clone();
+            if let Some(tag) = &e.revision {
+                context.retain(|line| !line.starts_with("Profil · "));
+                if let Some(profile) = profiles.iter().find(|p| &p.tag == tag) {
+                    context.push(format!("Profil · {}", profile.name));
+                }
+            }
+            item["context"] = json!(context);
+            match e.outcome.as_deref() {
+                Some("denied") => item["status"] = json!("Refusé"),
+                Some("cancelled") => item["status"] = json!("Annulé"),
+                _ => {}
+            }
+            item["diagnostic"] = crate::diagnostics::activity(&e.event, e.success);
             item["output"] = json!(e.output);
             if e.event == "job-skipped" {
                 item["status"] = json!("En attente");
@@ -103,11 +124,12 @@ fn protection() -> R<Value> {
                 level,
                 match level {
                     "CRITICAL" | "ERROR" => "error",
-                    "WARNING" | "UNKNOWN" => "warning",
+                    "WARNING" | "REVIEW" => "warning",
                     "OK" => "ok",
                     _ => "",
                 },
             );
+            item["diagnostic"] = crate::diagnostics::finding(f);
             item["finding"] = json!(safe(state::text(&f["id"])));
             item["evidence"] = json!(safe(state::text(&f["detail"])));
             item["revision"] = json!(crate::inspection::reference(&report, index));
@@ -117,6 +139,25 @@ fn protection() -> R<Value> {
     Ok(
         json!({"items":items,"at":safe(state::text(&report["created_at"])),"alerts":state::count(&report)}),
     )
+}
+pub fn partial(name: &str) -> R {
+    let data = match name {
+        "system" => {
+            json!({"metrics":local::desktop_metrics(),"free":fs2::available_space(state::home()).ok()})
+        }
+        "servers" => {
+            json!({"servers":section(servers()),"monitor":crate::adaptive::dashboard().ok()})
+        }
+        "profiles" => {
+            json!({"servers":section(servers()),"docker":section(crate::inspection::local_list())})
+        }
+        "activity" => json!({"activity":section(activity())}),
+        "security" => json!({"security":protection().unwrap_or_else(|e|section(Err(e)))}),
+        "copies" => json!({"copies":section(copies())}),
+        _ => return Err(err("Section inconnue")),
+    };
+    println!("{}", json!({"schema":1,"section":name,"data":data}));
+    Ok(())
 }
 pub fn overview() -> R {
     let [cpu, ram, disk] = local::desktop_metrics();
@@ -139,7 +180,7 @@ pub fn overview() -> R {
     let data = json!({"version":env!("CARGO_PKG_VERSION"),"host":safe(&local::hostname()),"metrics":[cpu,ram,disk],
         "history":history,"free":fs2::available_space(state::home()).ok(),"settings":preferences::current(),
         "servers":section(servers()),"activity":section(activity()),"copies":section(copies()),
-        "security":security,"docker":section(crate::inspection::local_list())});
+        "monitor":crate::adaptive::dashboard().ok(),"security":security,"docker":section(crate::inspection::local_list())});
     println!("{data}");
     Ok(())
 }

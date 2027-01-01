@@ -1,4 +1,3 @@
-//! Interactive home. Keep the line interface for pipes and basic terminals.
 mod categories;
 mod design;
 #[cfg(test)]
@@ -38,8 +37,7 @@ pub(crate) fn terminal_ui() -> R<(Reset, Terminal<CrosstermBackend<io::Stdout>>)
     require(supported(), "Terminal interactif requis")?;
     let reset = Reset(shell::enter()?);
     terminal::enable_raw_mode()?;
-    // A fresh fullscreen buffer has no cursor to preserve. Avoid a terminal
-    // position query, which can consume input or stall on a PTY.
+
     execute!(
         io::stdout(),
         terminal::Clear(terminal::ClearType::All),

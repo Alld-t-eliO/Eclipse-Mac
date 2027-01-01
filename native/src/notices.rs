@@ -37,11 +37,8 @@ fn store(priority: Priority, kind: &str, message: &str) -> R {
     save(&path, &v)
 }
 pub fn record(priority: Priority, kind: &str, message: &str) {
-    if let Err(e) = store(priority, kind, message) {
-        eprintln!(
-            "Historique des notifications indisponible · {}",
-            safe(&e.to_string())
-        );
+    if store(priority, kind, message).is_err() {
+        eprintln!("Historique des notifications indisponible");
     }
 }
 pub fn track<T>(kind: &str, result: R<T>) -> R<T> {

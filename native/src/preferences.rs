@@ -1,4 +1,3 @@
-//! Versioned presentation preferences. No credentials or executable commands.
 mod profiles;
 use crate::{
     ask, cockpit, state,

@@ -22,7 +22,6 @@ mod mac {
         )?;
         let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-        // Only read a fully populated proc_bsdinfo returned for this PID.
         let n = unsafe {
             libc::proc_pidinfo(
                 pid,
@@ -72,7 +71,8 @@ mod mac {
         let detail = crate::state::text(&f["detail"]);
         let network = f["title"] == "network";
         require(
-            f["level"] == "WARNING" && (network || f["title"] == "processes"),
+            (f["level"] == "WARNING" && (network || f["title"] == "processes"))
+                || (network && f["level"] == "REVIEW"),
             "Aucun processus associé",
         )?;
         let pid = detail
@@ -153,10 +153,10 @@ mod mac {
                 && confirm == format!("ARRÊTER {pid}"),
             "Confirmation ou processus incorrect",
         )?;
-        guard::unlock(&format!(
-            "Demander la fermeture de {} ({pid})",
-            current.executable
-        ))?;
+        guard::unlock(
+            crate::authorization::Operation::Process,
+            &format!("Demander la fermeture de {} ({pid})", current.executable),
+        )?;
         audit::logged(
             "process-term",
             serde_json::json!({"origin":"interactive","pid":pid,"name":current.executable.rsplit('/').next()}),
@@ -187,7 +187,10 @@ mod mac {
             target.executable
         );
         confirm(&format!("ARRÊTER {pid}"))?;
-        guard::unlock(&format!("Demander la fermeture de {} ({pid})", row.name))?;
+        guard::unlock(
+            crate::authorization::Operation::Process,
+            &format!("Demander la fermeture de {} ({pid})", row.name),
+        )?;
         audit::logged(
             "process-term",
             serde_json::json!({"origin":"interactive","pid":pid,"name":row.name}),
@@ -349,6 +352,9 @@ mod tests {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use mac::inspect;
+
 #[cfg(test)]
 mod history_tests {
     use super::*;
@@ -367,6 +373,3 @@ mod history_tests {
         assert!(h.report(30).unwrap().contains("RAM 1.0 Mio"));
     }
 }
-
-#[cfg(target_os = "macos")]
-pub(crate) use mac::inspect;

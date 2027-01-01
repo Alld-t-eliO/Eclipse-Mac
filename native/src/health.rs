@@ -1,4 +1,3 @@
-//! Offline health view. Export only typed aggregates, never raw log or profile fields.
 use crate::{audit, dashboard, doctor, files, state, support::*, tasks, term::*};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -104,7 +103,6 @@ impl Summary {
             number(self.free," Mio"),number(self.copies,""),number(self.alerts,""),number(self.jobs,""),self.missing,self.audit)
     }
     fn anonymous(&self) -> Value {
-        // Use ranges for storage and sample age. No timestamps, names, paths or arbitrary strings.
         json!({"format":1,"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,
             "free_space":self.free.map(|n|match n{0..=1023=>"<1 GiB",1024..=10239=>"1-10 GiB",_=>">=10 GiB"}),
             "cpu_percent":self.mac.cpu,"ram_percent":self.mac.ram,"disk_percent":self.mac.disk,"metric_alert":self.mac.alert,
@@ -117,7 +115,6 @@ impl Summary {
             serde_json::to_writer_pretty(file, &self.anonymous())?;
             Ok(())
         })?;
-        // A broken journal must not prevent a diagnostic export.
         if audit::record("support-export", true, json!({"origin":"interactive"})).is_err() {
             eprintln!("Rapport créé · journalisation indisponible");
         }

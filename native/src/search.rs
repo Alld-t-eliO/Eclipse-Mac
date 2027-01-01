@@ -1,4 +1,3 @@
-//! Local search. No background index or remote queries.
 use crate::{admin, ask, audit, state, support::*, tasks, term::*};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;

@@ -18,17 +18,48 @@ fn append(rows: &mut Value, v: &Value) -> R<bool> {
     a.drain(..a.len().saturating_sub(LIMIT));
     Ok(changed)
 }
+// Persist only numerical observations and the closed TLS status vocabulary.
+fn metric(k: &str, v: &Value) -> Value {
+    if k == "tls" {
+        return match v.as_str() {
+            Some(s @ ("DNS" | "TLS" | "CERT" | "TCP" | "-")) => json!(s),
+            Some(s) => s
+                .parse::<i64>()
+                .map(|n| json!(n.to_string()))
+                .unwrap_or_default(),
+            None => Value::Null,
+        };
+    }
+    if matches!(k, "cpu" | "ram" | "disk") {
+        if v.as_f64().is_some_and(|x| (0.0..=100.0).contains(&x)) {
+            return v.clone();
+        }
+        return Value::Null;
+    }
+    json!(v.as_u64())
+}
 pub fn sample(id: &str, v: &Value, cfg: &Value, failed: bool) -> R {
     let file = history(id);
     let lockfile = lock(&file)?;
     let mut rows = load(&file, json!([]))?;
-    let alert = failed
+    let exceeded = failed
         || ["cpu", "ram", "disk"].iter().any(|&k| {
             v[k].as_f64()
                 .is_some_and(|n| n >= cfg[k].as_f64().unwrap_or(100.))
         });
-    let mut point =
-        json!({"at":now(),"cpu":v["cpu"],"ram":v["ram"],"disk":v["disk"],"alert":alert});
+    let previous = rows.as_array().and_then(|r| r.last());
+    let alert = previous.is_some_and(|last| {
+        let same = last["cause"] == if failed { "unavailable" } else { "load" };
+        (exceeded && same && last["exceeded"] == true)
+            || (last["alert"] == true
+                && (exceeded
+                    || ["cpu", "ram", "disk"].iter().any(|k| {
+                        v[*k]
+                            .as_f64()
+                            .is_some_and(|n| n > cfg[*k].as_f64().unwrap_or(100.) - 5.)
+                    })))
+    });
+    let mut point = json!({"at":now(),"cpu":metric("cpu",&v["cpu"]),"ram":metric("ram",&v["ram"]),"disk":metric("disk",&v["disk"]),"alert":alert,"exceeded":exceeded,"cause":if failed{"unavailable"}else{"load"}});
     if id != "mac" {
         point["online"] = json!(v["error"] == "");
         for k in [
@@ -40,7 +71,7 @@ pub fn sample(id: &str, v: &Value, cfg: &Value, failed: bool) -> R {
             "probe_ms",
             "tls",
         ] {
-            point[k] = v[k].clone();
+            point[k] = metric(k, &v[k]);
         }
     }
     let changed = append(&mut rows, &point)?;
@@ -307,6 +338,15 @@ mod tests {
         assert!(remote_summary(&rows).contains("66.7% (2/3)"));
         assert!(transfer(&rows, "rx").starts_with("1.00 Mio"));
         assert_eq!(transfer(&rows, "tx"), "—");
+    }
+    #[test]
+    fn history_excludes_free_text() {
+        for name in ["cpu", "tcp_ms", "tls", "rx"] {
+            assert!(metric(name, &json!("private-content")).is_null());
+        }
+        assert_eq!(metric("tls", &json!("CERT")), "CERT");
+        assert_eq!(metric("tls", &json!("-2")), "-2");
+        assert_eq!(metric("rx", &json!(23)), 23);
     }
     #[test]
     fn history_and_alert_transitions() {

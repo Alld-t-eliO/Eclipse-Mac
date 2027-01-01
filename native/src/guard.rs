@@ -1,8 +1,29 @@
 use crate::{audit, support::*};
 use zeroize::Zeroizing;
-pub fn unlock(label: &str) -> R {
-    let res = auth(label);
-    audit::record("touch-id", res.is_ok(), serde_json::json!({"action":label}))?;
+#[derive(Debug)]
+pub(crate) struct KeychainStatus(pub i32);
+impl std::fmt::Display for KeychainStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Accès au Trousseau impossible")
+    }
+}
+impl std::error::Error for KeychainStatus {}
+
+use crate::authorization::{self, Access, Operation};
+pub fn unlock(op: Operation, label: &str) -> R {
+    let res = match op.access() {
+        Access::Read => return Err(err("Opération biométrique invalide")),
+        _ if authorization::unattended() => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Action interactive requise",
+        )),
+        Access::Owner | Access::Confidential | Access::Change => auth(label),
+    };
+    audit::record(
+        "touch-id",
+        res.is_ok(),
+        serde_json::json!({"operation":op,"outcome":audit::outcome(&res)}),
+    )?;
     res
 }
 #[cfg(not(target_os = "macos"))]
@@ -18,11 +39,13 @@ fn auth(label: &str) -> R {
     use objc2::runtime::Bool;
     use objc2_foundation::{NSError, NSString};
     use objc2_local_authentication::{LABiometryType, LAContext, LAPolicy};
+    account_home()?;
     let (tx, rx) = std::sync::mpsc::channel();
     let callback = block2::RcBlock::new(move |ok: Bool, _error: *mut NSError| {
-        let _ = tx.send(ok.as_bool());
+        let cancelled = !ok.as_bool()
+            && unsafe { _error.as_ref() }.is_some_and(|e| matches!(e.code(), -2 | -4 | -9));
+        let _ = tx.send((ok.as_bool(), cancelled));
     });
-    // Retain both context and callback until completion. No password fallback.
     unsafe {
         let ctx = LAContext::new();
         ctx.setLocalizedFallbackTitle(Some(&NSString::from_str("")));
@@ -38,16 +61,28 @@ fn auth(label: &str) -> R {
             &NSString::from_str(&format!("Éclipse · {label}")),
             &callback,
         );
-        require(
-            rx.recv_timeout(std::time::Duration::from_secs(90))
-                .unwrap_or(false),
-            "Authentification refusée",
-        )
+        match rx.recv_timeout(std::time::Duration::from_secs(90)) {
+            Ok((true, _)) => Ok(()),
+            Ok((false, true)) => Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Authentification annulée",
+            )),
+            Ok((false, false)) => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Authentification refusée",
+            )),
+            Err(_) => {
+                ctx.invalidate();
+                Err(err("Authentification interrompue"))
+            }
+        }
     }
 }
 #[cfg(target_os = "macos")]
 fn stored(create: bool, account: &str) -> R<Zeroizing<Vec<u8>>> {
-    stored_item(create, account, None, false)
+    let interactive =
+        crate::desktop::active() || std::io::IsTerminal::is_terminal(&std::io::stdin());
+    keychain_scope(interactive, || stored_item(create, account, None, false))
 }
 #[cfg(target_os = "macos")]
 fn stored_item(
@@ -82,7 +117,6 @@ fn stored_item(
             } else {
                 openssl::rand::rand_bytes(&mut buf)?;
             }
-            // Add only. A concurrent creator must never replace a key.
             unsafe {
                 let s = |x| CFString::wrap_under_get_rule(x);
                 let d = CFDictionary::from_CFType_pairs(&[
@@ -93,6 +127,7 @@ fn stored_item(
                         s(kSecAttrAccessible),
                         s(if background {security_framework_sys::access_control::kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly}else{kSecAttrAccessibleWhenUnlockedThisDeviceOnly}).as_CFType(),
                     ),
+                    (s(kSecAttrSynchronizable), core_foundation::boolean::CFBoolean::false_value().as_CFType()),
                     (s(kSecValueData), CFData::from_buffer(&buf).as_CFType()),
                 ]);
                 require(
@@ -100,11 +135,12 @@ fn stored_item(
                     "Échec de création dans le trousseau",
                 )?;
             }
-            if background {
-                let readback = stored_item(false, account, None, true)?;
-                require(*readback == *buf, "Échec de vérification du Trousseau")?;
-            }
+            let readback = stored_item(false, account, None, background)?;
+            require(*readback == *buf, "Échec de vérification du Trousseau")?;
             buf
+        }
+        Err(e) if account == "security-memory-v1" => {
+            return Err(std::io::Error::other(KeychainStatus(e.code())))
         }
         _ => return Err(err("Trousseau indisponible ou clé absente")),
     };
@@ -122,6 +158,7 @@ pub fn key(create: bool) -> R<Zeroizing<Vec<u8>>> {
 pub fn local_key(create: bool) -> R<Zeroizing<Vec<u8>>> {
     let id = crate::state::app().join("local-backup.id");
     let _lock = lock(&id)?;
+    require(!id.is_symlink(), "Empreinte de clé liée")?;
     let exists = id.symlink_metadata().map(|_| true).or_else(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             Ok(false)
@@ -129,7 +166,8 @@ pub fn local_key(create: bool) -> R<Zeroizing<Vec<u8>>> {
             Err(e)
         }
     })?;
-    let key = stored(create && !exists, "local-backup-v1")?;
+    let initialize = create && !exists && !existing_local_archives(&crate::files::recovery())?;
+    let key = stored(initialize, "local-backup-v1")?;
     let digest = crate::state::digest(&key);
     if exists {
         require(
@@ -149,16 +187,75 @@ pub(crate) fn result_key(
     seed: Option<&[u8]>,
     interactive: bool,
 ) -> R<Zeroizing<Vec<u8>>> {
+    let account = if legacy {
+        "execution-legacy-v1"
+    } else {
+        "execution-v2"
+    };
+    account_key(account, create, seed, interactive)
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn monitor_key(create: bool, interactive: bool) -> R<Zeroizing<Vec<u8>>> {
+    account_key("security-memory-v1", create, None, interactive)
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn monitor_key(_: bool, _: bool) -> R<Zeroizing<Vec<u8>>> {
+    Err(err("Trousseau macOS requis"))
+}
+#[cfg(target_os = "macos")]
+fn account_key(
+    account: &str,
+    create: bool,
+    seed: Option<&[u8]>,
+    interactive: bool,
+) -> R<Zeroizing<Vec<u8>>> {
+    keychain_scope(interactive, || stored_item(create, account, seed, true))
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn keychain_scope<T>(interactive: bool, work: impl FnOnce() -> R<T>) -> R<T> {
     use security_framework_sys::keychain::{
         SecKeychainGetUserInteractionAllowed, SecKeychainSetUserInteractionAllowed,
     };
+    use std::sync::Mutex;
+    account_home()?;
+    static INTERACTION: Mutex<()> = Mutex::new(());
+    let _guard = INTERACTION
+        .lock()
+        .map_err(|_| err("Trousseau indisponible"))?;
+    if interactive && !authorization::unattended() {
+        return work();
+    }
+    let mut prior = 0;
+    unsafe {
+        require(
+            SecKeychainGetUserInteractionAllowed(&mut prior) == 0
+                && SecKeychainSetUserInteractionAllowed(0) == 0,
+            "Trousseau non interactif indisponible",
+        )?;
+    }
+    let result = work();
+    require(
+        unsafe { SecKeychainSetUserInteractionAllowed(prior) } == 0,
+        "État du Trousseau non restauré",
+    )?;
+    result
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn result_key(_: bool, _: bool, _: Option<&[u8]>, _: bool) -> R<Zeroizing<Vec<u8>>> {
+    Err(err("Trousseau macOS requis"))
+}
+
+pub(crate) fn private_unlock(label: &str) -> R {
+    unlock(Operation::SecurityCenter, label)
+}
+
+#[cfg(target_os = "macos")]
+fn account_home() -> R {
     use std::{
         ffi::{CStr, OsStr},
         os::unix::ffi::OsStrExt,
         path::Path,
-        sync::Mutex,
     };
-    // HOME alone never isolates the login keychain. Refuse alternate homes before any Security call.
     let mut buffer = vec![0u8; 16384];
     let mut pw = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut found = std::ptr::null_mut();
@@ -183,35 +280,39 @@ pub(crate) fn result_key(
             "Trousseau désactivé pour ce dossier personnel",
         )?;
     }
-    static INTERACTION: Mutex<()> = Mutex::new(());
-    let _guard = INTERACTION
-        .lock()
-        .map_err(|_| err("Trousseau indisponible"))?;
-    let account = if legacy {
-        "execution-legacy-v1"
-    } else {
-        "execution-v2"
-    };
-    if interactive {
-        return stored_item(create, account, seed, true);
-    }
-    // The file-keychain interaction flag is process-wide. The LaunchAgent runs in its own process.
-    let mut prior = 0;
-    unsafe {
-        require(
-            SecKeychainGetUserInteractionAllowed(&mut prior) == 0
-                && SecKeychainSetUserInteractionAllowed(0) == 0,
-            "Trousseau non interactif indisponible",
-        )?;
-    }
-    let result = stored_item(create, account, seed, true);
-    require(
-        unsafe { SecKeychainSetUserInteractionAllowed(prior) } == 0,
-        "État du Trousseau non restauré",
-    )?;
-    result
+    Ok(())
 }
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn result_key(_: bool, _: bool, _: Option<&[u8]>, _: bool) -> R<Zeroizing<Vec<u8>>> {
-    Err(err("Trousseau macOS requis"))
+
+fn existing_local_archives(root: &std::path::Path) -> R<bool> {
+    if root.is_symlink() {
+        return Err(err("Dossier de récupération lié"));
+    }
+    if !root.try_exists()? {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_symlink() || path.extension().is_some_and(|s| s == "els") {
+            return Ok(true);
+        }
+        if kind.is_dir() {
+            match path.join(crate::local_backup::CONTENT).symlink_metadata() {
+                Ok(_) => return Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(false)
+}
+#[test]
+fn local_archive_blocks_key_creation_without_marker() -> R {
+    let t = tempfile::tempdir()?;
+    assert!(!existing_local_archives(t.path())?);
+    std::fs::create_dir(t.path().join("snapshot"))?;
+    std::fs::write(t.path().join("snapshot/contents.els"), b"incomplete")?;
+    assert!(existing_local_archives(t.path())?);
+    Ok(())
 }

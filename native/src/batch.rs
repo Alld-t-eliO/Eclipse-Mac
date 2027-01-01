@@ -118,7 +118,10 @@ pub fn multiple(visible: &[&Path]) -> R {
             let parent = dest.parent().ok_or_else(|| err("Dossier parent absent"))?;
             ui_line!("Copier vers {}", safe(&dest.to_string_lossy()));
             confirm("COPY")?;
-            guard::unlock("Copier plusieurs fichiers")?;
+            guard::unlock(
+                crate::authorization::Operation::Files,
+                "Copier plusieurs fichiers",
+            )?;
             audit::logged(
                 "files",
                 json!({"action":"copy","count":files.len(),"origin":"interactive"}),

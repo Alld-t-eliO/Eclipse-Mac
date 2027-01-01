@@ -1,4 +1,3 @@
-//! Compare two local recovery snapshots without extracting or changing either.
 use crate::{support::*, term::safe};
 use std::{
     collections::BTreeMap,
@@ -149,7 +148,10 @@ pub fn open(root: &Path) -> R {
         private_existing(src)?;
         if src.join(crate::local_backup::CONTENT).try_exists()? {
             if key.is_none() {
-                crate::guard::unlock("Comparer les copies locales")?;
+                crate::guard::unlock(
+                    crate::authorization::Operation::BackupRead,
+                    "Comparer les copies locales",
+                )?;
                 key = Some(crate::guard::local_key(false)?);
             }
             let dest = stage.path().join(paths.len().to_string());

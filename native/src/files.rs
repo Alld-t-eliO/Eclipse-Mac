@@ -7,7 +7,7 @@ use crate::{
 use serde_json::json;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Cursor, Read, Write},
+    io::{Cursor, Read, Seek, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -274,25 +274,12 @@ fn archive(src: &Path, dst: &Path) -> R {
     let mut f = tempfile::NamedTempFile::new_in(dst.parent().ok_or_else(|| err("Chemin"))?)?;
     encrypt_zip(&buf, &k, &seed, &mut f)?;
     f.as_file().sync_all()?;
-    let check = Zeroizing::new(fs::read(f.path())?);
-    require(
-        check.starts_with(MAGIC) && check[MAGIC.len()..].starts_with(&seed),
-        "Entête incorrect",
-    )?;
-    let end = check
-        .len()
-        .checked_sub(16)
-        .ok_or_else(|| err("Archive tronquée"))?;
-    require(end == MAGIC.len() + 28 + buf.len(), "Taille incorrecte")?;
-    let verified = Zeroizing::new(openssl::symm::decrypt_aead(
-        openssl::symm::Cipher::aes_256_gcm(),
-        &k,
-        Some(&seed[16..]),
-        MAGIC,
-        &check[MAGIC.len() + 28..end],
-        &check[end..],
-    )?);
-    require(verified[..] == buf[..], "Archive altérée")?;
+    let original = f.as_file().metadata()?;
+    f.as_file_mut().rewind()?;
+    let actual = header(f.as_file_mut())?;
+    require(actual == seed, "Entête incorrect")?;
+    decrypt_zip(f.as_file_mut(), &k, &seed, original.len(), Some(&buf))?;
+    verify_source(&original, &f.path().symlink_metadata()?)?;
     f.persist_noclobber(dst).map_err(|e| e.error)?;
     Ok(())
 }
@@ -314,6 +301,64 @@ fn encrypt_zip(buf: &[u8], key: &[u8], seed: &[u8; 28], mut output: impl Write) 
     cipher.get_tag(&mut tag)?;
     output.write_all(&tag)?;
     Ok(())
+}
+fn header(input: &mut impl Read) -> R<[u8; 28]> {
+    let mut magic = [0; MAGIC.len()];
+    input.read_exact(&mut magic)?;
+    require(magic == MAGIC, "Entête incorrect")?;
+    let mut seed = [0; 28];
+    input.read_exact(&mut seed)?;
+    Ok(seed)
+}
+// Never expose output until the full tag and length have been verified.
+fn decrypt_zip(
+    input: &mut impl Read,
+    key: &[u8],
+    seed: &[u8; 28],
+    size: u64,
+    expected: Option<&[u8]>,
+) -> R<Zeroizing<Vec<u8>>> {
+    use openssl::symm::{Cipher, Crypter, Mode};
+    require(
+        (MAGIC.len() as u64 + 44..=MAX + 4194304).contains(&size),
+        "Taille incorrecte",
+    )?;
+    let length = size as usize - MAGIC.len() - 44;
+    require(
+        expected.is_none_or(|v| v.len() == length),
+        "Taille incohérente",
+    )?;
+    let mut output = Zeroizing::new(Vec::with_capacity(if expected.is_some() {
+        0
+    } else {
+        length
+    }));
+    let mut cipher = Crypter::new(Cipher::aes_256_gcm(), Mode::Decrypt, key, Some(&seed[16..]))?;
+    cipher.aad_update(MAGIC)?;
+    let mut chunk = vec![0; 65536];
+    let mut clear = Zeroizing::new(vec![0; 65552]);
+    let mut same = true;
+    for start in (0..length).step_by(chunk.len()) {
+        let n = (length - start).min(chunk.len());
+        input.read_exact(&mut chunk[..n])?;
+        require(
+            cipher.update(&chunk[..n], &mut clear)? == n,
+            "Bloc GCM incomplet",
+        )?;
+        if let Some(bytes) = expected {
+            same &= openssl::memcmp::eq(&clear[..n], &bytes[start..start + n]);
+        } else {
+            output.extend_from_slice(&clear[..n]);
+        }
+    }
+    let mut tag = [0; 16];
+    input.read_exact(&mut tag)?;
+    cipher.set_tag(&tag)?;
+    require(
+        matches!(cipher.finalize(&mut clear), Ok(0)) && same && input.read(&mut chunk[..1])? == 0,
+        "Échec de l’authentification",
+    )?;
+    Ok(output)
 }
 fn extract(raw: &[u8], dst: &Path) -> R {
     let mut z = zip::ZipArchive::new(Cursor::new(raw))?;
@@ -396,32 +441,26 @@ fn restore(src: &Path, dst: &Path) -> R<String> {
         }
     } else {
         require(src.is_file(), "Choisir un fichier")?;
-        let mut data = Vec::new();
-        regular_input(src)?
-            .take(MAX + 4194305)
-            .read_to_end(&mut data)?;
-        require(
-            data.len() <= MAX as usize + 4194304,
-            "Archive trop volumineuse",
-        )?;
-        if let Some(b) = data.strip_prefix(MAGIC) {
-            require(b.len() >= 44, "Archive tronquée")?;
+        let mut input = regular_input(src)?;
+        verify_source(&initial, &input.metadata()?)?;
+        require(initial.len() <= MAX + 4194304, "Archive trop volumineuse")?;
+        let mut prefix = [0; MAGIC.len()];
+        if initial.len() >= MAGIC.len() as u64 {
+            input.read_exact(&mut prefix)?;
+        }
+        input.rewind()?;
+        if prefix == MAGIC {
+            let seed = header(&mut input)?;
             let pass = Zeroizing::new(crate::cockpit::shell::password("Phrase secrète · ")?);
-            let k = archive_key(&pass, &b[..16])?;
-            let end = b.len() - 16;
-            let raw = Zeroizing::new(
-                openssl::symm::decrypt_aead(
-                    openssl::symm::Cipher::aes_256_gcm(),
-                    &k,
-                    Some(&b[16..28]),
-                    MAGIC,
-                    &b[28..end],
-                    &b[end..],
-                )
-                .map_err(|_| err("Échec de l’authentification"))?,
-            );
+            let k = archive_key(&pass, &seed[..16])?;
+            let raw = decrypt_zip(&mut input, &k, &seed, initial.len(), None)?;
+            verify_source(&initial, &src.symlink_metadata()?)?;
             extract(&raw, tmp.path())?;
         } else {
+            let mut data = Zeroizing::new(Vec::with_capacity(initial.len() as usize));
+            input.take(initial.len() + 1).read_to_end(&mut data)?;
+            require(data.len() as u64 == initial.len(), "Taille incohérente")?;
+            verify_source(&initial, &src.symlink_metadata()?)?;
             extract(&data, tmp.path())?;
         }
     }
@@ -447,7 +486,7 @@ pub fn recover() -> R {
                 "Dossier de destination"
             })?)?;
             require(!src.is_symlink(), "Liens interdits")?;
-            guard::unlock("Récupération")?;
+            guard::unlock(crate::authorization::Operation::Restore, "Récupération")?;
             if op == "2" {
                 require(src.is_dir(), "Dossier requis")?;
                 audit::interactive("archive", || archive(&src, &dst))
@@ -568,7 +607,10 @@ pub fn manage() -> R {
         safe(&dst.display().to_string())
     );
     confirm("APPLY")?;
-    guard::unlock("Modifier les fichiers locaux")?;
+    guard::unlock(
+        crate::authorization::Operation::Files,
+        "Modifier les fichiers locaux",
+    )?;
     audit::logged("files", json!({"action":op,"origin":"interactive"}), || {
         recheck()?;
         inside(&dst)?;
@@ -627,7 +669,10 @@ pub fn cache() -> R {
     let trash = home().join(".Trash");
     private(&trash)?;
     confirm(&name)?;
-    guard::unlock("Déplacer le cache dans la corbeille")?;
+    guard::unlock(
+        crate::authorization::Operation::Files,
+        "Déplacer le cache dans la corbeille",
+    )?;
     audit::interactive("cache", || {
         private(&root)?;
         let after = dir.symlink_metadata()?;
@@ -667,6 +712,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(clear, body);
+        let read = |data: &[u8], key: &[u8]| {
+            let mut r = Cursor::new(data);
+            let seed = header(&mut r)?;
+            decrypt_zip(&mut r, key, &seed, data.len() as u64, None)
+        };
+        assert_eq!(*read(&data, &key).unwrap(), body);
+        assert!(read(&data, &[0; 32]).is_err());
+        assert!(read(&data[..data.len() - 1], &key).is_err());
+        data[80] ^= 1;
+        assert!(read(&data, &key).is_err());
+    }
+    #[test]
+    fn v2_memory() -> R {
+        let mb = match std::env::var("ECLIPSE_FIXTURE_MB").as_deref() {
+            Ok("16") => 16,
+            Ok("32") => 32,
+            _ => 1,
+        };
+        let body = Zeroizing::new(vec![77; mb * 1024 * 1024]);
+        let key = [32; 32];
+        let seed = [7; 28];
+        let mut f = tempfile::tempfile()?;
+        encrypt_zip(&body, &key, &seed, &mut f)?;
+        f.sync_all()?;
+        f.rewind()?;
+        if std::env::var_os("ECLIPSE_FIXTURE_LEGACY").is_some() {
+            let mut data = Zeroizing::new(Vec::with_capacity(f.metadata()?.len() as usize));
+            f.read_to_end(&mut data)?;
+            let end = data.len() - 16;
+            let raw = Zeroizing::new(openssl::symm::decrypt_aead(
+                openssl::symm::Cipher::aes_256_gcm(),
+                &key,
+                Some(&seed[16..]),
+                MAGIC,
+                &data[MAGIC.len() + 28..end],
+                &data[end..],
+            )?);
+            assert_eq!(raw, body);
+        } else {
+            let size = f.metadata()?.len();
+            assert_eq!(header(&mut f)?, seed);
+            decrypt_zip(&mut f, &key, &seed, size, Some(&body))?;
+        }
+        Ok(())
     }
     #[test]
     fn archive_paths() {

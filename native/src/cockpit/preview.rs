@@ -1,4 +1,3 @@
-//! Render actual terminal buffers with synthetic values for the documentation.
 use super::*;
 use std::fmt::Write;
 

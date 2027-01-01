@@ -79,15 +79,7 @@ pub fn validate(v: &Value) -> R {
     )
 }
 fn allowed(role: &str, op: &str) -> bool {
-    match op {
-        "probe" | "volumes" | "inventory" => true,
-        "ssh" | "sftp" | "browse" | "ls" | "get" | "put" => role == "admin",
-        "list" | "stats" | "top" | "logs" | "start" | "stop" | "restart" => {
-            matches!(role, "operator" | "admin")
-        }
-        "backup" => matches!(role, "backup" | "operator" | "admin"),
-        _ => false,
-    }
+    crate::authorization::remote(role, op).is_some()
 }
 pub fn current(p: &Profile) -> R {
     require(
@@ -152,7 +144,8 @@ fn command(p: &Profile, op: &str, cid: &str) -> R<Command> {
 pub fn request(p: &Profile, op: &str, a: &[&str]) -> R<String> {
     current(p)?;
     let role = p.raw["role"].as_str().unwrap_or("monitor");
-    require(allowed(role, op), "Action interdite pour ce rôle")?;
+    let access = crate::authorization::remote(role, op)
+        .ok_or_else(|| err("Action interdite pour ce rôle"))?;
     let mut label = format!("{} · {op}", p.name);
     if matches!(op, "stats" | "top" | "logs" | "start" | "stop" | "restart") {
         require(
@@ -174,19 +167,15 @@ pub fn request(p: &Profile, op: &str, a: &[&str]) -> R<String> {
     } else {
         None
     };
-    if !(matches!(
-        op,
-        "probe" | "inventory" | "volumes" | "list" | "ls" | "browse" | "stats" | "top"
-    ) || (op == "backup" && role == "backup"))
-    {
-        guard::unlock(&label)?;
+    if access != crate::authorization::Access::Read && !crate::authorization::autonomous(role, op) {
+        guard::unlock(crate::authorization::Operation::Remote, &label)?;
     }
     audit::logged(
         &format!("infra-{op}"),
         json!({"profile":p.name,"revision":p.tag,"container":a.first().filter(|v| crate::remote::id(v)).map(|v| &v[..12])}),
         || {
             current(p)?;
-            match (op, a) {
+            let result = match (op, a) {
                 ("ssh" | "sftp", []) => {
                     require(command(p, op, "")?.status()?.success(), "Échec de session")?;
                     Ok(String::new())
@@ -215,7 +204,7 @@ pub fn request(p: &Profile, op: &str, a: &[&str]) -> R<String> {
                 ("get", [src, dst]) => {
                     let dir = path(if dst.is_empty() { "~/Downloads" } else { dst })?;
                     crate::files::inside(&dir.join("eclipse-download"))?;
-                    crate::sftp::receive(command(p, "batch", "")?, src, &dir)
+                    crate::sftp::receive(command(p, "batch", "")?, src, &dir, || current(p))
                 }
                 ("put", [_, _]) => upload
                     .as_ref()
@@ -231,7 +220,14 @@ pub fn request(p: &Profile, op: &str, a: &[&str]) -> R<String> {
                     capture(command(p, op, cid)?, &[], 40)
                 }
                 _ => Err(err("Valeur incorrecte · opération")),
+            }?;
+            if matches!(
+                access,
+                crate::authorization::Access::Read | crate::authorization::Access::Confidential
+            ) {
+                current(p)?;
             }
+            Ok(result)
         },
     )
 }
@@ -542,7 +538,10 @@ pub fn edit(op: &str, p: Option<&Profile>) -> R {
         rows.push(row);
     }
     confirm(&format!("{op} {name}"))?;
-    guard::unlock(&format!("{op} {name}"))?;
+    guard::unlock(
+        crate::authorization::Operation::Profile,
+        &format!("{op} {name}"),
+    )?;
     let _lock = lock(&file)?;
     require(
         initial == load(&file, json!([]))?,
@@ -552,6 +551,51 @@ pub fn edit(op: &str, p: Option<&Profile>) -> R {
         save(&file, &data)
     })
 }
+pub(crate) fn security_containers(p: &Profile) -> R<String> {
+    current(p)?;
+    require(
+        allowed(get(&p.raw, "role"), "list"),
+        "Rôle Docker insuffisant",
+    )?;
+    let data = capture(command(p, "list", "")?, &[], 20)?;
+    current(p)?;
+    Ok(data)
+}
+// Fixed, read-only extension of the existing batch probe. No user command or forwarding.
+pub(crate) fn security_probe(p: &Profile, deep: bool) -> R<String> {
+    current(p)?;
+    validate(&p.raw)?;
+    let user = get(&p.raw, "user");
+    require(
+        !user.is_empty()
+            && !user.eq_ignore_ascii_case("root")
+            && user != "0"
+            && allowed(p.raw["role"].as_str().unwrap_or("monitor"), "probe"),
+        "Compte SSH non privilégié explicite requis",
+    )?;
+    let mut args = ssh::plan(&fields(p, "probe")?)?;
+    let probe = args.pop().ok_or_else(|| err("Sonde absente"))?;
+    let extra = if deep {
+        include_str!("adaptive/inventory.cmd")
+    } else {
+        ""
+    };
+    let c = command(p, "probe", "")?;
+    let mut clean = Command::new(c.get_program());
+    clean.env_clear();
+    for (k, v) in c.get_envs() {
+        if let Some(v) = v {
+            clean.env(k, v);
+        }
+    }
+    clean.args(args).arg(format!(
+        "test \"$(id -u)\" -gt 0 || exit 77\n{probe}\n{extra}\nprintf 'end=1\\n'"
+    ));
+    let data = capture(clean, &[], 25)?;
+    current(p)?;
+    Ok(data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

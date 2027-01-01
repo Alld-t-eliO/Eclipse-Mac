@@ -1,4 +1,3 @@
-//! Read-only category views. Never dispatch an action from a focus event.
 use super::*;
 use crate::{audit, doctor, health, preferences, queue, security, vault};
 

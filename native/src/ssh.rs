@@ -1,4 +1,3 @@
-//! OpenSSH plans for stored endpoints.
 use crate::support::{require, R};
 use std::{
     io,
@@ -93,6 +92,8 @@ pub fn plan(fields: &[String]) -> io::Result<Vec<String>> {
         || host.len() > 253
         || !valid(host, "_.:-")
         || !valid(user, "_.-")
+        || user.eq_ignore_ascii_case("root")
+        || user == "0"
         || (host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err())
     {
         return Err(bad());
@@ -136,7 +137,6 @@ pub fn plan(fields: &[String]) -> io::Result<Vec<String>> {
     Ok(args)
 }
 
-// Dry planner only. The caller retains authorization, audit and process limits.
 pub fn remote_plan(fields: &[String]) -> io::Result<()> {
     print!("{}", transport(fields)?.join("\0"));
     Ok(())

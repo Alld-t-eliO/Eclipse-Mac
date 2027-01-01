@@ -1,4 +1,3 @@
-//! Optional user LaunchAgent. Registration takes effect at the next login.
 use crate::{
     audit, guard,
     state::{self, home},
@@ -11,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 const LABEL: &str = "local.eclipse.run-due";
-fn installed() -> PathBuf {
+pub(crate) fn installed() -> PathBuf {
     home().join(".local/share/eclipse-native/bin/eclipse")
 }
 fn file() -> PathBuf {
@@ -20,14 +19,17 @@ fn file() -> PathBuf {
         .join(format!("{LABEL}.plist"))
 }
 pub fn manifest() -> R<Vec<u8>> {
+    agent_manifest(LABEL, "--scheduled-tick")
+}
+pub(crate) fn agent_manifest(label: &str, flag: &str) -> R<Vec<u8>> {
     let mut d = plist::Dictionary::new();
     let exe = installed();
-    d.insert("Label".into(), LABEL.into());
+    d.insert("Label".into(), label.into());
     d.insert(
         "ProgramArguments".into(),
         plist::Value::Array(vec![
             exe.to_str().ok_or_else(|| err("Chemin invalide"))?.into(),
-            "--scheduled-tick".into(),
+            flag.into(),
         ]),
     );
     d.insert("StartInterval".into(), 300i64.into());
@@ -49,13 +51,67 @@ fn configured(p: &Path) -> R<bool> {
         Err(e) => Err(e),
     }
 }
-fn check_install() -> R {
+
+pub(crate) fn deployment_ready(base: &Path) -> R {
+    require(
+        matches!(base.join("deployment.pending").symlink_metadata(),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        "Déploiement interrompu. Exécuter la récupération avant de continuer",
+    )
+}
+pub(crate) fn verify_pair() -> R {
+    let base = home().join(".local/share/eclipse-native");
+    deployment_ready(&base)?;
+    let bundle = home().join("Applications/Eclipse.app");
+    match bundle.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return require(
+                matches!(base.join("paired-v1").symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+                "Application associée absente",
+            )
+        }
+        Ok(meta) if meta.is_dir() => {}
+        _ => return Err(err("Application non vérifiable")),
+    }
+    let engine = bundle.join("Contents/MacOS/eclipse-engine");
+    require(
+        engine.canonicalize()? == engine && installed().canonicalize()? == installed(),
+        "Chemin de moteur non conforme",
+    )?;
+    same_engine(&installed(), &engine)
+}
+pub(crate) fn same_engine(left: &Path, right: &Path) -> R {
+    use std::io::Read;
+    let mut a = regular_input(left)?;
+    let mut b = regular_input(right)?;
+    let x = a.metadata()?;
+    let y = b.metadata()?;
+    let msg = "Moteurs Eclipse différents. Vérifier l’installation avant de continuer.";
+    require(
+        x.len() == y.len() && x.len() > 0 && x.len() <= 128 * 1024 * 1024,
+        msg,
+    )?;
+    let mut buf = [0; 32768];
+    let mut cmp = [0; 32768];
+    let mut left_bytes = x.len();
+    while left_bytes > 0 {
+        let n = left_bytes.min(buf.len() as u64) as usize;
+        a.read_exact(&mut buf[..n])?;
+        b.read_exact(&mut cmp[..n])?;
+        require(buf[..n] == cmp[..n], msg)?;
+        left_bytes -= n as u64;
+    }
+    crate::files::verify_source(&x, &left.symlink_metadata()?)?;
+    crate::files::verify_source(&y, &right.symlink_metadata()?)
+}
+pub(crate) fn check_install() -> R {
     require(
         cfg!(target_os = "macos")
             && std::env::current_exe()?.canonicalize()? == installed()
             && !installed().is_symlink(),
         "Utiliser la commande Eclipse installée sur macOS",
     )?;
+    verify_pair()?;
     require(
         !std::env::vars_os().any(|(k, _)| {
             k.to_string_lossy().starts_with("ECLIPSE_")
@@ -63,6 +119,12 @@ fn check_install() -> R {
                 && k != "ECLIPSE_LINE_INPUT"
         }),
         "Utiliser les emplacements par défaut pour la planification",
+    )
+}
+pub(crate) fn still_enabled() -> R {
+    require(
+        configured(&file())?,
+        "Planification désactivée pendant ce passage",
     )
 }
 pub fn tick() -> R {
@@ -109,7 +171,10 @@ pub fn menu() -> R {
     }
     check_install()?;
     confirm(action)?;
-    guard::unlock(&format!("{action} la planification Eclipse"))?;
+    guard::unlock(
+        crate::authorization::Operation::Schedule,
+        &format!("{action} la planification Eclipse"),
+    )?;
     let _lock = lock(&state::app().join("scheduler"))?;
     private(p.parent().unwrap())?;
     require(configured(&p)? == active, "Configuration modifiée")?;
@@ -134,6 +199,30 @@ pub fn menu() -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_publication_blocks_use() -> R {
+        let d = tempfile::tempdir()?;
+        deployment_ready(d.path())?;
+        let p = d.path().join("deployment.pending");
+        fs::write(&p, b"pending")?;
+        assert!(deployment_ready(d.path()).is_err());
+        fs::remove_file(&p)?;
+        std::os::unix::fs::symlink("missing", &p)?;
+        assert!(deployment_ready(d.path()).is_err());
+        Ok(())
+    }
+    #[test]
+    fn mismatched_engines() -> R {
+        let tmp = tempfile::tempdir()?;
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fs::write(&a, b"test1")?;
+        fs::write(&b, b"test1")?;
+        same_engine(&a, &b)?;
+        fs::write(&b, b"test2")?;
+        assert!(same_engine(&a, &b).is_err());
+        Ok(())
+    }
     #[test]
     fn registration_is_exclusive() {
         let d = tempfile::tempdir().unwrap();

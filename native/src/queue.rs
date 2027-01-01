@@ -1,4 +1,3 @@
-//! Persist intent before spawning. Never replay an interrupted operation automatically.
 use crate::{cockpit, state, support::*, term::safe, work::Job};
 use crossterm::event::KeyCode;
 use ratatui::{prelude::*, widgets::*};
@@ -123,7 +122,6 @@ fn launch(tasks: &mut [Task], i: usize) -> R {
     }
     Ok(())
 }
-// The dashboard owns the same queue lock and job as the dedicated view.
 pub struct Direct {
     tasks: Vec<Task>,
     index: usize,

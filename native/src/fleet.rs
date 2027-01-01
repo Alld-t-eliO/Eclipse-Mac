@@ -1,4 +1,3 @@
-//! ECLIPSE/1 and /2 rows contain raw metrics, never terminal presentation or credentials.
 use std::fmt::Write;
 use std::io::{self, ErrorKind};
 

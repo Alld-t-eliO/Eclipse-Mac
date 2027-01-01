@@ -1,4 +1,3 @@
-//! ACCUEIL and its menu stack belong to the native process.
 use crate::{
     ask, fleet, local, show_pages,
     state::{self, Profile},

@@ -229,14 +229,16 @@ fn action(input: Value) -> R<Value> {
     let op = text(&input["op"]);
     let id = text(&input["id"]);
     require(a == "mac" || crate::remote::id(a), "Machine invalide")?;
+    let (_, label) = crate::authorization::adaptive(
+        op,
+        a == "mac",
+        gui_pipe(),
+        input.get("identity").is_some(),
+    )?;
     let authorize = op == "authorize-memory";
-    if (op == "read" || authorize) && (!gui_pipe() || input.get("identity").is_some()) {
-        return Err(err("Identité externe non autorisée"));
-    }
     if op == "read" || authorize {
         if authorize {
-            require(a == "mac", "Autorisation locale uniquement")?;
-            owner("Lire la clé et vérifier l’ancre du Trousseau", a)?;
+            owner(label, a)?;
         }
         let machines = assets()?;
         if !machines.iter().any(|m| m["id"] == a) {
@@ -260,52 +262,49 @@ fn action(input: Value) -> R<Value> {
         data["machines"] = json!(machines);
         return Ok(data);
     }
-    if matches!(op, "report-export" | "report-open") {
-        require(gui_pipe(), "Interface requise")?;
-        desktop_check()?;
-        check_target(a)?;
-        audit::record("report-access", true, json!({"action":op,"origin":"gui"}))?;
+    if op == "report-outcome" {
+        let action = text(&input["action"]);
+        let outcome = text(&input["outcome"]);
+        require(
+            matches!(action, "report-open" | "report-export" | "report-list")
+                && matches!(outcome, "denied" | "cancelled" | "success" | "error")
+                && crate::execution::valid_id(id),
+            "Résultat de rapport invalide",
+        )?;
+        // A GUI receipt is metadata, never evidence of authority or a capability.
+        audit::record(
+            "report-gui-outcome",
+            outcome == "success",
+            json!({"origin":"gui","action":action,"asset":a,"operation_id":id,"outcome":outcome}),
+        )?;
         return Ok(json!({"ok":true}));
     }
-    require(
-        gui_pipe(),
-        "Modification réservée à l’interface propriétaire",
-    )?;
-    if op == "recover-memory" {
-        require(a == "mac", "Récupération locale uniquement")?;
-        let token = store::token()?;
-        owner(
-            "Réautoriser cette image de surveillance et suspendre les sondes",
-            a,
+    if matches!(op, "report-export" | "report-open" | "report-list") {
+        require(
+            crate::execution::valid_id(id),
+            "Opération de rapport invalide",
         )?;
+        desktop_check()?;
+        check_target(a)?;
+        audit::record(
+            "report-access-begin",
+            true,
+            json!({"action":op,"origin":"gui","asset":a,"operation_id":id}),
+        )?;
+        return Ok(json!({"ok":true}));
+    }
+    if op == "recover-memory" {
+        let token = store::token()?;
+        owner(label, a)?;
         audit::logged("monitor-recovery", json!({"origin":"owner"}), || {
             store::recover(&token)
         })?;
         return Ok(Value::Null);
     }
-    let label = match op {
-        "audit" => "Consulter le rapport confidentiel",
-        "approve" => "Valider les catégories de confiance",
-        "restore" => "Restaurer la référence",
-        "revoke" => "Révoquer la validation",
-        "configure" => "Modifier la supervision et les autorisations",
-        "reset" => "Effacer le profil appris",
-        "recalibrate" => "Recalibrer une métrique sur trois mesures vérifiées",
-        "undo" => "Restaurer le profil appris",
-        "scan-decision" => "Qualifier un constat du dernier contrôle local",
-        "decision" => "Enregistrer une décision de sécurité",
-        "install" => "Installer la supervision au prochain démarrage",
-        "uninstall" => "Retirer la supervision",
-        _ => return Err(err("Opération interdite")),
-    };
-    require(
-        a == "mac" || !matches!(op, "install" | "uninstall" | "scan-decision"),
-        "Action locale uniquement",
-    )?;
     owner(label, a)?;
     audit::logged(
         "monitor-change",
-        json!({"action":op,"origin":"owner"}),
+        json!({"action":op,"origin":"owner","asset":a}),
         || {
             check_target(a)?;
             if matches!(op, "install" | "uninstall") {

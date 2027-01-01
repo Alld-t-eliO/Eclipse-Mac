@@ -1,4 +1,3 @@
-//! Shared chrome and adaptive layout for full-screen views.
 use super::*;
 use ratatui::widgets::{BorderType, Clear, Padding};
 

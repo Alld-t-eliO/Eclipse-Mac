@@ -1,4 +1,3 @@
-//! Local Keychain archives use their own key and authenticated format identifier.
 use crate::{files, guard, support::*, vault};
 use std::{
     fs::File,
@@ -93,7 +92,10 @@ pub fn export(src: &Path, dst: &Path, kit: bool) -> R {
     let key = if kit {
         vault::kit(false, true)?
     } else {
-        guard::unlock("Restaurer une copie locale")?;
+        guard::unlock(
+            crate::authorization::Operation::Restore,
+            "Restaurer une copie locale",
+        )?;
         guard::local_key(false)?
     };
     open(src, Some(dst), &key)

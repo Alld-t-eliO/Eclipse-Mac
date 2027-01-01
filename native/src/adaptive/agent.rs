@@ -302,7 +302,7 @@ pub fn tick() -> R {
         if let Err(e) = &result {
             let issue = store::Issue::from_error(e);
             if issue != store::Issue::Storage {
-                details["reason"] = json!(issue.to_string());
+                details["reason"] = json!(issue.code());
                 degraded = Some(issue);
             }
         }

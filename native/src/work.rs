@@ -1,4 +1,3 @@
-//! One foreground dashboard worker. Only its own operations see cancellation.
 use crate::{audit, files, notices, security, support::*, vault};
 use std::{
     cell::RefCell,
@@ -16,6 +15,18 @@ struct State {
 }
 thread_local! {static ACTIVE:RefCell<Option<Arc<State>>>=const{RefCell::new(None)};}
 pub fn check() -> R {
+    if crate::desktop::active() {
+        let mut pipe = libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            events: 0,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pipe, 1, 0) } > 0
+            && pipe.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Session fermée"));
+        }
+    }
     if ACTIVE.with(|a| {
         a.borrow()
             .as_ref()
@@ -45,7 +56,7 @@ pub fn progress(done: usize, total: usize, label: &str) -> R {
 }
 pub fn wait_time(remaining: std::time::Duration) -> std::time::Duration {
     ACTIVE.with(|a| {
-        if a.borrow().is_some() {
+        if crate::desktop::active() || a.borrow().is_some() {
             remaining.min(std::time::Duration::from_millis(150))
         } else {
             remaining

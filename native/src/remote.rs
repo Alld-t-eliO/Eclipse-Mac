@@ -1,4 +1,3 @@
-//! Native Docker and SFTP menus.
 use crate::{ask, show_pages, state::Profile, term::*};
 use std::io;
 

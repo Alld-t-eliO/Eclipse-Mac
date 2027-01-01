@@ -1,4 +1,3 @@
-//! Typed GUI requests. No user-supplied command, socket, network address or file path.
 use crate::{audit, guard, network, remote, security, state, support::*, term::safe};
 use serde_json::{json, Value};
 use std::{os::unix::fs::FileTypeExt, path::Path, process::Command};
@@ -59,7 +58,6 @@ fn local(args: &[&str], timeout: u64) -> R<String> {
     cmd.args(args);
     if args.first() == Some(&"logs") {
         use std::os::unix::process::CommandExt;
-        // Docker demultiplexes container stdout/stderr. Merge only for this authenticated request.
         unsafe {
             cmd.pre_exec(|| {
                 if libc::dup2(libc::STDOUT_FILENO, libc::STDERR_FILENO) < 0 {
@@ -103,6 +101,10 @@ fn docker(host: &str, tag: &str, op: &str, cid: &str, confirmation: &str) -> R<V
             || ((write || matches!(op, "stats" | "logs" | "top")) && remote::id(cid)),
         "Requête Docker incorrecte",
     )?;
+    require(
+        host.is_empty() == tag.is_empty() && (write || confirmation.is_empty()),
+        "Cible ou confirmation incorrecte",
+    )?;
     let target = if host.is_empty() { "Mac" } else { host };
     if write {
         require(
@@ -138,7 +140,10 @@ fn docker(host: &str, tag: &str, op: &str, cid: &str, confirmation: &str) -> R<V
             "top" => local(&["top", cid, "-eo", "pid,ppid,pcpu,rss,comm"], 8)?,
             _ => {
                 let short = &cid[..12];
-                guard::unlock(&format!("Docker · Mac · {op} {short}"))?;
+                guard::unlock(
+                    crate::authorization::Operation::Docker,
+                    &format!("Docker · Mac · {op} {short}"),
+                )?;
                 audit::logged(
                     &format!("docker-{op}"),
                     json!({"origin":"interactive","container":short}),
@@ -157,6 +162,13 @@ fn docker(host: &str, tag: &str, op: &str, cid: &str, confirmation: &str) -> R<V
     Ok(json!({"text":text}))
 }
 fn handle(args: &[&str]) -> R<Value> {
+    require(
+        args.len() <= 6
+            && args
+                .iter()
+                .all(|arg| arg.len() <= 4096 && !arg.contains(['\r', '\n', '\0'])),
+        "Paramètres incorrects",
+    )?;
     match args {
         ["docker", host, tag, op, cid, token] => docker(host, tag, op, cid, token),
         #[cfg(target_os = "macos")]
@@ -171,6 +183,20 @@ fn handle(args: &[&str]) -> R<Value> {
         }
         _ => Err(err("Requête inconnue")),
     }
+}
+#[test]
+fn rejects_mixed_docker_targets_before_access() {
+    for args in [
+        ["docker", "", "tag", "list", "", ""],
+        ["docker", "fixture", "", "list", "", ""],
+        ["docker", "", "", "list", "", "unexpected"],
+    ] {
+        assert_eq!(
+            handle(&args).unwrap_err().to_string(),
+            "Cible ou confirmation incorrecte"
+        );
+    }
+    assert!(handle(&["result", &"x".repeat(4097)]).is_err());
 }
 pub fn dispatch(args: &[&str]) -> R {
     let result = handle(args).unwrap_or_else(|e| json!({"error":safe(&e.to_string())}));

@@ -1,4 +1,3 @@
-// Named snapshots of UI settings. Never include machine profiles or credentials.
 use super::{commit, describe, export, file, read, validate, Settings};
 use crate::{ask, audit, state, support::*, term::*};
 use std::collections::BTreeMap;

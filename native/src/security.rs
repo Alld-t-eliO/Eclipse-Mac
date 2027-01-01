@@ -39,281 +39,324 @@ fn list() -> R<Vec<PathBuf>> {
     files.sort_unstable_by(|a, b| b.cmp(a));
     Ok(files.into_iter().map(|(_, p)| p).collect())
 }
+fn history() -> R<Vec<Value>> {
+    let mut v = crate::adaptive::scans(20)?;
+    for path in list()?.into_iter().take(40) {
+        v.push(state::json(&path)?)
+    }
+    Ok(v)
+}
 pub(crate) fn latest() -> R<Value> {
-    let missing = || err("Lancer d’abord une analyse");
-    if !reports().try_exists()? {
-        return Err(missing());
+    if let Some(v) = crate::adaptive::scans(1)?.pop() {
+        return Ok(v);
     }
-    let mut newest = None;
-    for candidate in report_paths()? {
-        newest = newest.max(Some(candidate?));
-    }
-    state::json(&newest.ok_or_else(missing)?.1)
+    let file = list()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| err("Lancer d’abord une analyse"))?;
+    state::json(&file)
 }
 fn finding(id: &str, title: &str, level: &str, info: &str, fix: &str) -> Value {
     json!({"id":id,"title":safe(title),"level":level,"detail":safe(info.trim_end()),"remediation":fix})
 }
-pub fn scan(deep: bool) -> R<Value> {
-    let mut findings = Vec::new();
-    let mut checks = json!({});
-    let mut requested = Vec::new();
-    let firewall = "/usr/libexec/ApplicationFirewall/socketfilterfw";
-    let probes: &[(&str, &str, &[&str], &str, &str)] = &[
-        (
-            "filevault",
-            "/usr/bin/fdesetup",
-            &["status"],
-            "filevault is on",
-            "Vérifier le chiffrement du disque",
-        ),
-        (
-            "sip",
-            "/usr/bin/csrutil",
-            &["status"],
-            "status: enabled",
-            "Vérifier la protection de l’intégrité du système",
-        ),
-        (
-            "gatekeeper",
-            "/usr/sbin/spctl",
-            &["--status"],
-            "assessments enabled",
-            "Vérifier les réglages de sécurité des applications",
-        ),
-        (
-            "firewall",
-            firewall,
-            &["--getglobalstate"],
-            "firewall is enabled",
-            "Vérifier les réglages du pare-feu",
-        ),
-        (
-            "stealth",
-            firewall,
-            &["--getstealthmode"],
-            "enabled",
-            "Vérifier le mode furtif du pare-feu",
-        ),
-        (
-            "sharing",
-            "/usr/sbin/systemsetup",
-            &["-getremotelogin"],
-            "remote login: off",
-            "Vérifier les accès distants",
-        ),
-        (
-            "updates",
-            "/usr/sbin/softwareupdate",
-            &["--schedule"],
-            "check is on",
-            "Vérifier les mises à jour automatiques",
-        ),
-        (
-            "network",
-            "/usr/sbin/lsof",
-            &["-nP", "-iTCP", "-sTCP:LISTEN"],
-            "",
-            "Examiner les processus en écoute",
-        ),
-        (
-            "services",
-            "/bin/launchctl",
-            &["list"],
-            "",
-            "Examiner les services",
-        ),
-        (
-            "processes",
-            "/bin/ps",
-            &["-axo", "pid=,pcpu=,rss=,comm="],
-            "",
-            "Examiner les emplacements d’exécution inhabituels",
-        ),
-        (
-            "docker",
-            "/usr/local/bin/docker",
-            &["info", "--format", "{{json .SecurityOptions}}"],
-            "name=rootless",
-            "Vérifier les privilèges du service",
-        ),
-        (
-            "available-updates",
-            "/usr/sbin/softwareupdate",
-            &["--list"],
-            "no new software",
-            "Examiner les mises à jour disponibles",
-        ),
-    ];
-    for &(name, exe, args, expected, fix) in probes {
-        if name == "available-updates" && !deep {
-            continue;
-        }
-        crate::work::progress(requested.len(), probes.len() + 3 - usize::from(!deep), name)?;
-        requested.push(name);
-        let id = format!("mac.{name}.enabled");
-        let result = if name == "docker" {
-            crate::inspection::docker_security()
-        } else {
-            run(exe, args)
-        };
-        match result {
-            Err(_) => {
-                checks[name] = json!({"status":"unavailable"});
-                findings.push(finding(
-                    &id,
-                    name,
-                    "UNKNOWN",
-                    "Indisponible ou droits insuffisants",
-                    fix,
-                ));
+struct Scan {
+    checks: Value,
+    findings: Vec<Value>,
+    requested: Vec<&'static str>,
+}
+impl Scan {
+    fn system(&mut self, deep: bool) -> R<usize> {
+        let Self {
+            checks,
+            findings,
+            requested,
+        } = self;
+        let firewall = "/usr/libexec/ApplicationFirewall/socketfilterfw";
+        let probes: &[(&str, &str, &[&str], &str, &str)] = &[
+            (
+                "filevault",
+                "/usr/bin/fdesetup",
+                &["status"],
+                "filevault is on",
+                "Vérifier le chiffrement du disque",
+            ),
+            (
+                "sip",
+                "/usr/bin/csrutil",
+                &["status"],
+                "status: enabled",
+                "Vérifier la protection de l’intégrité du système",
+            ),
+            (
+                "gatekeeper",
+                "/usr/sbin/spctl",
+                &["--status"],
+                "assessments enabled",
+                "Vérifier les réglages de sécurité des applications",
+            ),
+            (
+                "firewall",
+                firewall,
+                &["--getglobalstate"],
+                "firewall is enabled",
+                "Vérifier les réglages du pare-feu",
+            ),
+            (
+                "stealth",
+                firewall,
+                &["--getstealthmode"],
+                "enabled",
+                "Vérifier le mode furtif du pare-feu",
+            ),
+            (
+                "sharing",
+                "/usr/sbin/systemsetup",
+                &["-getremotelogin"],
+                "remote login: off",
+                "Vérifier les accès distants",
+            ),
+            (
+                "updates",
+                "/usr/sbin/softwareupdate",
+                &["--schedule"],
+                "check is on",
+                "Vérifier les mises à jour automatiques",
+            ),
+            (
+                "network",
+                "/usr/sbin/lsof",
+                &["-nP", "-iTCP", "-sTCP:LISTEN"],
+                "",
+                "Examiner les processus en écoute",
+            ),
+            (
+                "services",
+                "/bin/launchctl",
+                &["list"],
+                "",
+                "Examiner les services",
+            ),
+            (
+                "processes",
+                "/bin/ps",
+                &["-axo", "pid=,pcpu=,rss=,comm="],
+                "",
+                "Examiner les emplacements d’exécution inhabituels",
+            ),
+            (
+                "docker",
+                "/usr/local/bin/docker",
+                &["info", "--format", "{{json .SecurityOptions}}"],
+                "name=rootless",
+                "Vérifier les privilèges du service",
+            ),
+            (
+                "available-updates",
+                "/usr/sbin/softwareupdate",
+                &["--list"],
+                "no new software",
+                "Examiner les mises à jour disponibles",
+            ),
+        ];
+        for &(name, exe, args, expected, fix) in probes {
+            if name == "available-updates" && !deep {
+                continue;
             }
-            Ok(data) => {
-                checks[name] = json!({"status":"completed"});
-                if !expected.is_empty() {
-                    let normalized = data.to_lowercase();
-                    let positive = if name == "stealth" {
-                        matches!(
-                            normalized.trim().trim_end_matches('.'),
-                            "firewall stealth mode is on"
-                                | "firewall stealth mode is enabled"
-                                | "stealth mode enabled"
-                        )
-                    } else {
-                        normalized.contains(expected)
-                    };
-                    let level = if positive && !normalized.contains("disabled") {
-                        "OK"
-                    } else {
-                        "WARNING"
-                    };
-                    findings.push(finding(&id, name, level, &data, fix));
-                } else {
-                    let mut count = 0;
-                    for line in data
-                        .lines()
-                        .filter(|l| {
-                            l.contains("/tmp/")
-                                || l.contains("/var/folders/")
-                                || l.contains("/Downloads/")
-                                || (name == "network" && l.contains("*:"))
-                        })
-                        .take(100)
-                    {
-                        count += 1;
-                        findings.push(finding(
-                            &format!("{id}.{count}"),
-                            name,
-                            "WARNING",
-                            line,
-                            fix,
-                        ));
-                    }
+            crate::work::progress(requested.len(), probes.len() + 3 - usize::from(!deep), name)?;
+            requested.push(name);
+            let id = format!("mac.{name}.enabled");
+            let result = if name == "docker" {
+                crate::inspection::docker_security()
+            } else {
+                run(exe, args)
+            };
+            match result {
+                Err(_) => {
+                    checks[name] = json!({"status":"unavailable"});
                     findings.push(finding(
                         &id,
                         name,
-                        "INFO",
-                        &format!("{} records · {count} to review", data.lines().count()),
+                        "UNKNOWN",
+                        "Indisponible ou droits insuffisants",
                         fix,
                     ));
                 }
-            }
-        }
-    }
-    for (name, roots) in [
-        (
-            "filesystem",
-            vec![
-                home().join(".ssh"),
-                home().join(".zshrc"),
-                home().join(".zprofile"),
-                home().join(".bashrc"),
-                home().join(".bash_profile"),
-                app(),
-            ],
-        ),
-        (
-            "persistence",
-            vec![
-                home().join("Library/LaunchAgents"),
-                "/Library/LaunchAgents".into(),
-                "/Library/LaunchDaemons".into(),
-            ],
-        ),
-    ] {
-        crate::work::progress(requested.len(), probes.len() + 3 - usize::from(!deep), name)?;
-        requested.push(name);
-        let mut complete = true;
-        for root in roots {
-            if !root.try_exists().unwrap_or_else(|_| {
-                complete = false;
-                false
-            }) {
-                continue;
-            }
-            for (idx, item) in walkdir::WalkDir::new(&root)
-                .max_depth(1)
-                .into_iter()
-                .enumerate()
-            {
-                if idx >= 1000 || findings.len() > 1500 {
-                    complete = false;
-                    break;
-                }
-                let Ok(e) = item else {
-                    complete = false;
-                    continue;
-                };
-                let Ok(m) = e.path().symlink_metadata() else {
-                    complete = false;
-                    continue;
-                };
-                let label = e.path().display().to_string();
-                let mut reason = if m.is_symlink() {
-                    "Lien non suivi"
-                } else if m.mode() & 0o022 != 0 {
-                    "Modifiable par le groupe ou les autres utilisateurs"
-                } else {
-                    ""
-                };
-                if name == "persistence" && m.is_file() && label.ends_with(".plist") {
-                    match state::bytes(e.path()).and_then(|b| {
-                        plist::Value::from_reader(std::io::Cursor::new(b)).map_err(|_| err("plist"))
-                    }) {
-                        Ok(v) => {
-                            let d = v.as_dictionary();
-                            let program = d
-                                .and_then(|m| m.get("Program"))
-                                .and_then(|v| v.as_string())
-                                .or_else(|| {
-                                    d?.get("ProgramArguments")?.as_array()?.first()?.as_string()
-                                })
-                                .unwrap_or("");
-                            if ["/tmp/", "/private/tmp/", "/Users/Shared/", "/var/tmp/"]
-                                .iter()
-                                .any(|dir| program.starts_with(dir))
-                            {
-                                reason = "Lancement depuis un chemin temporaire ou partagé";
-                            }
+                Ok(data) => {
+                    checks[name] = json!({"status":"completed"});
+                    if !expected.is_empty() {
+                        let normalized = data.to_lowercase();
+                        let positive = if name == "stealth" {
+                            matches!(
+                                normalized.trim().trim_end_matches('.'),
+                                "firewall stealth mode is on"
+                                    | "firewall stealth mode is enabled"
+                                    | "stealth mode enabled"
+                            )
+                        } else {
+                            normalized.contains(expected)
+                        };
+                        let level = if positive && !normalized.contains("disabled") {
+                            "OK"
+                        } else {
+                            "WARNING"
+                        };
+                        findings.push(finding(&id, name, level, &data, fix));
+                    } else {
+                        let mut count = 0;
+                        for line in data
+                            .lines()
+                            .filter(|l| {
+                                l.contains("/tmp/")
+                                    || l.contains("/var/folders/")
+                                    || l.contains("/Downloads/")
+                                    || (name == "network" && l.contains("*:"))
+                            })
+                            .take(100)
+                        {
+                            count += 1;
+                            findings.push(finding(
+                                &format!("{id}.{count}"),
+                                name,
+                                if name == "network" {
+                                    "REVIEW"
+                                } else {
+                                    "WARNING"
+                                },
+                                line,
+                                fix,
+                            ));
                         }
-                        Err(_) => {
-                            complete = false;
-                            reason = "Fichier plist illisible"
-                        }
+                        findings.push(finding(
+                            &id,
+                            name,
+                            "INFO",
+                            &format!("{} records · {count} to review", data.lines().count()),
+                            fix,
+                        ));
                     }
                 }
-                if !reason.is_empty() {
-                    findings.push(finding(
+            }
+        }
+        Ok(probes.len() + 3 - usize::from(!deep))
+    }
+    fn paths(&mut self, total: usize) -> R {
+        let Self {
+            checks,
+            findings,
+            requested,
+        } = self;
+        for (name, roots) in [
+            (
+                "filesystem",
+                vec![
+                    home().join(".ssh"),
+                    home().join(".zshrc"),
+                    home().join(".zprofile"),
+                    home().join(".bashrc"),
+                    home().join(".bash_profile"),
+                    app(),
+                ],
+            ),
+            (
+                "persistence",
+                vec![
+                    home().join("Library/LaunchAgents"),
+                    "/Library/LaunchAgents".into(),
+                    "/Library/LaunchDaemons".into(),
+                ],
+            ),
+        ] {
+            crate::work::progress(requested.len(), total, name)?;
+            requested.push(name);
+            let mut complete = true;
+            for root in roots {
+                if !root.try_exists().unwrap_or_else(|_| {
+                    complete = false;
+                    false
+                }) {
+                    continue;
+                }
+                for (idx, item) in walkdir::WalkDir::new(&root)
+                    .max_depth(1)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if idx >= 1000 || findings.len() > 1500 {
+                        complete = false;
+                        break;
+                    }
+                    let Ok(e) = item else {
+                        complete = false;
+                        continue;
+                    };
+                    let Ok(m) = e.path().symlink_metadata() else {
+                        complete = false;
+                        continue;
+                    };
+                    let label = e.path().display().to_string();
+                    let mut reason = if m.is_symlink() {
+                        "Lien non suivi"
+                    } else if m.mode() & 0o022 != 0 {
+                        "Modifiable par le groupe ou les autres utilisateurs"
+                    } else {
+                        ""
+                    };
+                    if name == "persistence" && m.is_file() && label.ends_with(".plist") {
+                        match state::bytes(e.path()).and_then(|b| {
+                            plist::Value::from_reader(std::io::Cursor::new(b))
+                                .map_err(|_| err("plist"))
+                        }) {
+                            Ok(v) => {
+                                let d = v.as_dictionary();
+                                let program = d
+                                    .and_then(|m| m.get("Program"))
+                                    .and_then(|v| v.as_string())
+                                    .or_else(|| {
+                                        d?.get("ProgramArguments")?.as_array()?.first()?.as_string()
+                                    })
+                                    .unwrap_or("");
+                                if ["/tmp/", "/private/tmp/", "/Users/Shared/", "/var/tmp/"]
+                                    .iter()
+                                    .any(|dir| program.starts_with(dir))
+                                {
+                                    reason = "Lancement depuis un chemin temporaire ou partagé";
+                                }
+                            }
+                            Err(_) => {
+                                complete = false;
+                                reason = "Fichier plist illisible"
+                            }
+                        }
+                    }
+                    if !reason.is_empty() {
+                        findings.push(finding(
                         name,
                         &label,
                         "WARNING",
                         reason,
                         "Vérifier le propriétaire, les droits et l’origine avant toute modification",
                     ));
+                    }
                 }
             }
+            checks[name] = json!({"status":if complete{"completed"}else{"partial"}});
         }
-        checks[name] = json!({"status":if complete{"completed"}else{"partial"}});
+        Ok(())
     }
+}
+pub fn scan(deep: bool) -> R<Value> {
+    let mut scan = Scan {
+        checks: json!({}),
+        findings: Vec::new(),
+        requested: Vec::new(),
+    };
+    let total = scan.system(deep)?;
+    scan.paths(total)?;
+    let Scan {
+        mut requested,
+        mut checks,
+        mut findings,
+    } = scan;
     requested.push("xprotect");
     let available =
         std::path::Path::new("/Library/Apple/System/Library/CoreServices/XProtect.bundle").exists();
@@ -326,12 +369,10 @@ pub fn scan(deep: bool) -> R<Value> {
         "Vérifier les mises à jour du système",
     ));
     let report = json!({"created_at":now(),"findings":findings,"scan":{"revision":10,"deep":deep,"requested":requested,"checks":checks}});
-    let dest = reports().join(format!(
-        "scan-{}.json",
-        jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S-%9f")
-    ));
     crate::work::progress(requested.len(), requested.len(), "Enregistrement")?;
-    audit::logged("scan", json!({"deep":deep}), || save(&dest, &report))?;
+    audit::logged("scan", json!({"deep":deep}), || {
+        crate::adaptive::remember_scan(&report)
+    })?;
     Ok(report)
 }
 pub fn summary(v: &Value) -> String {
@@ -347,6 +388,10 @@ pub fn summary(v: &Value) -> String {
             text(&f["detail"])
         ));
         if !matches!(text(&f["level"]), "OK" | "INFO") {
+            out.push_str(&format!(
+                "  {}\n",
+                text(&crate::diagnostics::finding(f)["explanation"])
+            ));
             out.push_str(&format!("  → {}\n", text(&f["remediation"])));
         }
     }
@@ -444,8 +489,10 @@ fn compare(old: &Value, new: &Value) -> R<String> {
     Ok(out)
 }
 fn baseline_diff() -> R {
-    let old = state::json(&app().join("security-baseline.json"))
-        .map_err(|_| err("Référence absente ou illisible. Utiliser Sécurité → 4."))?;
+    let mut old = crate::adaptive::comparison(None)?;
+    if old.is_null() {
+        old = state::json(&app().join("security-baseline.json"))?;
+    }
     page(&compare(&old, &latest()?)?)
 }
 pub(crate) fn alert_lines() -> R<(String, Vec<String>)> {
@@ -564,7 +611,6 @@ fn secrets() -> R {
 }
 const MB: u64 = 1048576;
 pub fn menu() -> R {
-    let baseline = app().join("security-baseline.json");
     let policy = app().join("security-policy.json");
     loop {
         header("SÉCURITÉ // LOCAL");
@@ -572,12 +618,12 @@ pub fn menu() -> R {
             ("1", "Analyse"),
             ("2", "Analyse approfondie et mises à jour"),
             ("3", "Rapports"),
-            ("4", "Définir le dernier rapport comme référence"),
+            ("4", "Repère de diagnostic · sans validation de confiance"),
             ("5", "Comparer à la référence"),
             ("6", "Évaluer les règles"),
             ("7", "Secrets potentiels · chemins uniquement"),
             ("8", "Enregistrer le changement de mot de passe"),
-            ("9", "Exporter le dernier rapport JSON"),
+            ("9", "Centre adaptatif · résumé filtré"),
             ("0", "Retour"),
         ]))?
         .as_str()
@@ -586,31 +632,28 @@ pub fn menu() -> R {
             "1" => show(false)?,
             "2" => show(true)?,
             "3" => {
-                let files = list()?;
-                let m: Menu = files
+                let files = history()?;
+                let menu = files
                     .iter()
-                    .take(40)
                     .enumerate()
-                    .map(|(i, f)| {
-                        (
-                            (i + 1).to_string(),
-                            f.file_name().unwrap().to_string_lossy().to_string(),
-                        )
-                    })
+                    .map(|(i, f)| ((i + 1).to_string(), safe(text(&f["created_at"]))))
                     .chain(entries(&[("0", "Retour")]))
-                    .collect();
-                if let Some(p) = select(&m)?
+                    .collect::<Menu>();
+                if let Some(r) = select(&menu)?
                     .parse::<usize>()
                     .ok()
-                    .and_then(|n| n.checked_sub(1))
-                    .and_then(|n| files.get(n))
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| files.get(i))
                 {
-                    page(&summary(&state::json(p)?))?;
+                    page(&summary(r))?
                 }
             }
             "4" => {
-                guard::unlock("Enregistrer la référence de sécurité")?;
-                save(&baseline, &latest()?)?;
+                guard::unlock(
+                    crate::authorization::Operation::Baseline,
+                    "Enregistrer la référence de sécurité",
+                )?;
+                crate::adaptive::comparison(Some(&latest()?))?;
             }
             "5" => baseline_diff()?,
             "6" => {
@@ -629,7 +672,7 @@ pub fn menu() -> R {
                         out.push_str(&format!("Incomplet · {k}\n"));
                     }
                 }
-                let ranks = ["OK", "INFO", "WARNING", "ERROR", "CRITICAL"];
+                let ranks = ["OK", "INFO", "REVIEW", "WARNING", "ERROR", "CRITICAL"];
                 let rank = |s: &str| ranks.iter().position(|x| *x == s).unwrap_or(5);
                 for f in v["findings"].as_array().ok_or_else(|| err("Report"))? {
                     let id = text(&f["id"]);
@@ -653,7 +696,10 @@ pub fn menu() -> R {
             }
             "7" => secrets()?,
             "8" => {
-                guard::unlock("Enregistrer le changement de mot de passe")?;
+                guard::unlock(
+                    crate::authorization::Operation::PasswordState,
+                    "Enregistrer le changement de mot de passe",
+                )?;
                 let p = state::location(
                     "ECLIPSE_SECURITY_STATE_PATH",
                     app().join("security-state.json"),
@@ -664,8 +710,7 @@ pub fn menu() -> R {
                 save(&p, &v)?;
             }
             "9" => {
-                let mut f = crate::files::fresh(&path(&ask("Chemin du nouveau rapport")?)?)?;
-                serde_json::to_writer_pretty(&mut f, &latest()?)?;
+                page(&crate::adaptive::summary()?)?;
             }
             _ => {}
         }
@@ -707,11 +752,11 @@ fn recommendations(report: &Value) -> R<Vec<String>> {
 pub fn diagnostics() -> R {
     loop {
         header("DIAGNOSTIC ET CORRECTIONS");
-        let paths = list()?;
+        let paths = history()?;
         let Some(p) = paths.first() else {
             return page("Lancer une analyse du Mac avec 1 depuis l’accueil");
         };
-        let report = state::json(p)?;
+        let report = p.clone();
         let rows = recommendations(&report)?;
         ui_line!(
             "{} · {} recommandations",
@@ -738,7 +783,7 @@ pub fn diagnostics() -> R {
             "2" => {
                 let mut found = None;
                 for path in paths.iter().skip(1) {
-                    let old = state::json(path)?;
+                    let old = path.clone();
                     if let Ok(delta) = compare(&old, &report) {
                         found = Some(delta);
                         break;

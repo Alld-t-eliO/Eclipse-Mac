@@ -1,4 +1,3 @@
-//! Read the existing Python journal under its advisory lock. Never repair on read.
 use crate::{state::ascii_string, term::safe};
 use hmac::{Hmac, Mac};
 use serde_json::Value;
@@ -63,7 +62,6 @@ fn load(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-// Python json.dumps uses ASCII, spaces, and signed exponents with at least two digits.
 fn quoted(s: &str, out: &mut String) {
     if s.bytes()
         .all(|c| matches!(c, 32..=126) && c != b'"' && c != 92)
@@ -145,9 +143,21 @@ fn tag(text: &str) -> io::Result<[u8; 32]> {
     Ok(bytes)
 }
 
-// Only project explicitly supported scalar fields from a verified entry.
+mod privacy;
+pub(crate) fn outcome<T>(result: &io::Result<T>) -> &'static str {
+    match result {
+        Ok(_) => "success",
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => "cancelled",
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => "denied",
+        Err(_) => "error",
+    }
+}
+
 fn public_context(details: &Value) -> Vec<String> {
     [
+        ("operation", "Opération protégée"),
+        ("scope", "Référence locale"),
+        ("operation_id", "Opération"),
         ("profile", "Profil"),
         ("name", "Nom"),
         ("job", "Tâche"),
@@ -194,7 +204,6 @@ fn check(
         return Err(invalid());
     }
     let mut row: Value = serde_json::from_slice(line).map_err(|_| invalid())?;
-    // Require the original wire format, including field order, to reject duplicate keys.
     scratch.clear();
     append(&row, false, scratch);
     if row["prev"].as_str() != Some(previous) || scratch.as_bytes() != line {
@@ -218,6 +227,8 @@ fn check(
     let status = match row["success"].as_bool() {
         Some(true) if field("event").ends_with("-begin") => "début",
         Some(true) => "ok",
+        Some(false) if row["details"]["outcome"] == "denied" => "refusé",
+        Some(false) if row["details"]["outcome"] == "cancelled" => "annulé",
         Some(false) => "échec",
         None => "-",
     };
@@ -230,6 +241,7 @@ fn check(
             .as_str()
             .or_else(|| row["details"]["name"].as_str())
             .or_else(|| row["details"]["job"].as_str())
+            .or_else(|| row["details"]["scope"].as_str())
             .unwrap_or("-")
     ));
     Ok((
@@ -242,13 +254,24 @@ fn check(
                 .as_str()
                 .filter(|s| crate::execution::valid_id(s))
                 .map(str::to_owned),
-            context: public_context(&row["details"]),
+            context: {
+                let mut lines = public_context(&row["details"]);
+                if matches!(status, "refusé" | "annulé") {
+                    lines.push(format!("Résultat · {status}"));
+                }
+                lines
+            },
             success: if field("event").ends_with("-begin") {
                 None
             } else {
                 row["success"].as_bool()
             },
-            user_action: row["details"]["origin"] == "interactive",
+            revision: row["details"]["revision"].as_str().map(str::to_owned),
+            outcome: row["details"]["outcome"].as_str().map(str::to_owned),
+            user_action: matches!(
+                row["details"]["origin"].as_str(),
+                Some("interactive" | "gui" | "owner")
+            ),
         },
     ))
 }
@@ -340,11 +363,12 @@ pub struct Entry {
     pub output: Option<String>,
     pub success: Option<bool>,
     pub user_action: bool,
+    pub revision: Option<String>,
+    pub outcome: Option<String>,
 }
 pub fn entries(limit: usize) -> io::Result<(usize, VecDeque<Entry>)> {
     matching(limit, |_| true)
 }
-// Never return filtered results before checking the final journal head.
 pub fn matching(
     limit: usize,
     include: impl Fn(&Entry) -> bool,
@@ -378,8 +402,6 @@ fn dir() -> std::path::PathBuf {
 }
 static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-// Hold both locks only while copying the active segment. Another queued job
-// can append or rotate the journal as soon as the copy has finished.
 pub fn copy_segment(copy: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let _writer = WRITER.lock().map_err(|_| invalid())?;
     let _guard = crate::support::lock(&dir().join("audit.jsonl"))?;
@@ -410,8 +432,9 @@ pub fn record(event: &str, success: bool, details: Value) -> io::Result<()> {
     }
     verify_locked(&d, 0, &|_| true)?;
     let prev = String::from_utf8(load(&hp, 64)?).map_err(|_| invalid())?;
-    let mut row = serde_json::json!({"timestamp":now(),"user":std::env::var("USER").unwrap_or_default(),"event":event,"success":success,"details":details,"prev":prev});
     let key = key_file(&kp)?;
+    let details = privacy::minimize(&key, event, success, &details)?;
+    let mut row = serde_json::json!({"timestamp":now(),"user":"local","event":event,"success":success,"details":details,"prev":prev});
     let mut mac = Hmac::<Sha256>::new_from_slice(&key).map_err(|_| invalid())?;
     mac.update(encode(&row, true).as_bytes());
     let sig = format!("{:x}", mac.finalize().into_bytes());
@@ -440,7 +463,6 @@ pub fn record(event: &str, success: bool, details: Value) -> io::Result<()> {
             }
         }
     }
-    // Preserve the exact signed line until both files are durable.
     let pending = d.join("audit.pending");
     write(&pending, data.as_bytes())?;
     File::open(&d)?.sync_all()?;
@@ -462,7 +484,6 @@ pub fn record(event: &str, success: bool, details: Value) -> io::Result<()> {
     f.sync_all()?;
     write(&hp, sig.as_bytes())?;
     File::open(&d)?.sync_all()?;
-    // A leftover marker after commit is harmless. The next valid append replaces it.
     let _ = fs::remove_file(pending);
     Ok(())
 }
@@ -482,7 +503,6 @@ fn finalize(d: &Path) -> io::Result<std::path::PathBuf> {
     tag(&previous)?;
     let key = key_file(&d.join("audit.key"))?;
     let (candidate, _) = check(raw, &key, &previous, false, &mut String::new())?;
-    // The entire retained journal must terminate exactly at this signed successor.
     verify_chain(d, 0, &|_| true, candidate.as_bytes())?;
     let backup = tempfile::Builder::new().prefix("recovery-").tempdir_in(d)?;
     write(&backup.path().join("audit.head"), previous.as_bytes())?;
@@ -521,6 +541,10 @@ pub fn recover() -> io::Result<()> {
 pub fn logged<T>(event: &str, details: Value, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     record(&format!("{event}-begin"), true, details.clone())?;
     let res = f();
+    let mut details = details;
+    if details.is_object() {
+        details["outcome"] = Value::from(outcome(&res));
+    }
     record(event, res.is_ok(), details).map_err(|_| {
         io::Error::other("Échec de journalisation finale. Vérifier l’état avant de réessayer")
     })?;

@@ -1,4 +1,3 @@
-//! Read-only local tools. Never collect full process arguments or environments.
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
