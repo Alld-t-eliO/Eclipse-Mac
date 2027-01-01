@@ -5,6 +5,8 @@ pub(super) struct Plan {
     pub deep: bool,
     pub policy: Policy,
     pub attempt: i64,
+    pub when: agent::Deadline,
+    started: Option<i64>,
     revision: Vec<i64>,
 }
 fn revision(c: &Connection, a: &str) -> R<Vec<i64>> {
@@ -35,17 +37,21 @@ impl Plan {
         Ok(Self {
             asset: a.into(),
             deep,
+            when: agent::deadline(v, &policy, clock()),
+            started: None,
             policy,
             attempt: num(v, "attempt"),
             revision: revision(c, a)?,
         })
     }
-    pub fn probe(self) -> R<Reading> {
+    pub fn probe(mut self) -> R<Reading> {
         let a = self.asset.as_str();
         let p = &self.policy;
         let deep = self.deep;
-        let start = clock();
+        let _guard = lock(&store::root().join(format!("probe-{}", state::digest(a.as_bytes()))))?;
         check_target(a)?;
+        let start = clock();
+        self.started = Some(start);
         let result = collect::take(a, deep).map(|mut sample| {
             if a == "mac"
                 && sample
@@ -108,6 +114,11 @@ impl Reading {
         let a = plan.asset.as_str();
         let deep = plan.deep;
         let p = plan.policy;
+        if let Some(start) = plan.started {
+            if at < start || (!owner && start < plan.when.earliest) {
+                return Err(store::Issue::Stale.error());
+            }
+        }
         if revision(c, a)? != plan.revision
             || Policy::load(c, a)? != p
             || (!owner && (!p.enabled || p.pause > at))
@@ -126,6 +137,22 @@ impl Reading {
             }
         } else {
             baseline::failure(c, a, at, failure.ok_or_else(|| err("Sonde sans résultat"))?)?;
+        }
+        if let Some(start) = plan.started {
+            let mut info = last(c, "assets", a)?;
+            let when = if owner {
+                agent::Deadline {
+                    nominal: start,
+                    earliest: start,
+                }
+            } else {
+                plan.when
+            };
+            agent::stamp(&mut info, &p, when, start, at);
+            if let Some(fields) = info.as_object_mut() {
+                fields.remove("network_deferred");
+            }
+            put(c, "assets", a, "current", at, &info)?;
         }
         prune(c, a, &p, at)?;
 

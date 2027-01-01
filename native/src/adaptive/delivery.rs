@@ -3,7 +3,10 @@ use super::*;
 const TABLE: &str = "notification_preferences";
 fn queue(c: &Connection, a: &str) -> R<Value> {
     let raw:String=sql(c.query_row("SELECT COALESCE((SELECT body FROM notification_preferences WHERE asset=?1 AND id='outbox'),'{}')",[a],|r|r.get(0)))?;
-    serde_json::from_str(&raw).map_err(|_| err("File de notifications invalide"))
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| err("File de notifications invalide"))
 }
 fn save(c: &Connection, a: &str, q: &Value, at: i64) -> R {
     if &queue(c, a)? == q {
@@ -84,7 +87,7 @@ pub(super) fn plan(c: &Connection, a: &str, p: &Policy, at: i64, h: i64) -> R<Op
         a,
         &id,
         at,
-        &json!({"id":id,"at":at,"summary":num(&previous,"summary"),"total":total,"events":ids,"recap":recap,"state":"planned","sent":false}),
+        &json!({"id":id,"at":at,"summary":num(&previous,"summary"),"total":total,"events":ids,"recap":recap,"state":"planned","policy":state::digest(&serde_json::to_vec(p)?),"sent":false}),
     )?;
     Ok(Some(id))
 }
@@ -103,7 +106,8 @@ fn prepare(c: &Connection, a: &str, id: &str, at: i64, h: i64) -> R<Option<Strin
         .values()
         .filter(|e| ids.contains(&e["event"]) && p.matches(e))
         .collect::<Vec<_>>();
-    let valid = p.allowed(at, h)
+    let valid = job["policy"] == state::digest(&serde_json::to_vec(&p)?)
+        && p.allowed(at, h)
         && items.len() == ids.len()
         && (p.recap || job["recap"] != true)
         && (p.digest > 0 || job["total"] == 0);

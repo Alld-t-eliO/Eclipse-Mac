@@ -52,12 +52,16 @@ struct ServerList: View {
             width: 44, height: 44
           ).background(Ink.active, in: RoundedRectangle(cornerRadius: 10))
           VStack(alignment: .leading, spacing: 5) {
+            if let badge = store.snapshot?.monitor?[server.title] { Text(badge.label).secondary() }
             Text(server.title).font(.system(size: 19, weight: .semibold))
             Text("SSH · Port \(String(server.port ?? 22)) · \(roleLabel(server.role))").secondary()
           }
           Spacer()
           Badge(text: server.status, color: Ink.tone(server.tone))
           Menu {
+            Button("Centre de sécurité") {
+              store.center(0, machine: server.target ?? String(repeating: "0", count: 64))
+            }
             Button("Modifier le profil") {
               store.workspace = WorkspaceAction("Modifier", "edit", server)
             }

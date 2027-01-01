@@ -21,7 +21,8 @@ enum Page: Int, CaseIterable, Identifiable {
       "État de tes appareils et services", "Estimations du moteur Eclipse",
       "Profils SSH et derniers relevés enregistrés",
       "Choisis un appareil pour consulter ses conteneurs",
-      "Copies de récupération présentes sur ce Mac", "Résultats du dernier rapport enregistré",
+      "Copies de récupération présentes sur ce Mac",
+      "Contrôles et décisions de la machine sélectionnée",
       "Journal vérifié · 500 derniers événements",
       "Fichiers, automatisations et consoles intégrées",
       "Personnalisation et préférences", "Notes privées sur ce Mac",
@@ -166,6 +167,7 @@ struct Dashboard: View {
   }
   var protection: some View {
     Panel("Protection", .security) {
+      if let badge = data.monitor?["Mac local"] { Text(badge.label).secondary() }
       if let e = data.security.error { Text(e).foregroundStyle(Ink.amber) }
       if let n = data.security.alerts {
         Badge(text: n == 1 ? "1 alerte" : "\(n) alertes", color: n > 0 ? Ink.amber : Ink.muted)
@@ -200,7 +202,27 @@ struct Dashboard: View {
     }
   }
 }
+enum DisplayDefaults {
+  static let intervals = [0, 30, 60, 300]
+  static let destinations: [Page] = [.home, .system, .servers, .security, .activity, .settings]
+  static func start(_ raw: Int) -> Page { destinations.first { $0.rawValue == raw } ?? .home }
+  static func refreshDelay(_ value: Int, failed: Bool) -> Int? {
+    guard intervals.contains(value), value > 0 else { return nil }
+    return failed ? max(120, value) : value
+  }
+  static func reset(_ defaults: UserDefaults) {
+    for key in [
+      "compact", "interval", "dense", "startPage", "technical", "isoDates", "refreshWake",
+    ] { defaults.removeObject(forKey: key) }
+  }
+}
 struct Options: View {
+  @AppStorage("dense") var dense = false
+  @AppStorage("technical") var technical = false
+  @AppStorage("isoDates") var isoDates = false
+  @AppStorage("startPage") var startPage = 0
+  @AppStorage("refreshWake") var refreshWake = false
+  @LocalState private var restoring = false
   @EnvironmentObject var store: Store
   @AppStorage("compact") var compact = false
   @AppStorage("interval") var interval = 0
@@ -219,13 +241,39 @@ struct Options: View {
   var body: some View {
     Panel("Eclipse") {
       Toggle("Réduire la barre latérale", isOn: $compact).toggleStyle(.switch)
+      Toggle("Espacement réduit dans les panneaux", isOn: $dense)
+      Toggle("Afficher les identifiants techniques dans les détails", isOn: $technical)
+      Toggle("Dates ISO 8601 en UTC dans les diagnostics", isOn: $isoDates)
+      Picker("Au lancement", selection: $startPage) {
+        ForEach(DisplayDefaults.destinations) { page in Text(page.title).tag(page.rawValue) }
+      }
       Picker("Actualisation automatique", selection: $interval) {
         Text("Désactivée").tag(0)
         Text("30 secondes").tag(30)
         Text("1 minute").tag(60)
         Text("5 minutes").tag(300)
       }.pickerStyle(.menu).frame(maxWidth: 350)
-      Text("Les mesures sont actualisées uniquement lorsque la fenêtre est active.").secondary()
+      Toggle("Actualiser au retour de veille", isOn: $refreshWake).disabled(interval == 0)
+      Text(
+        "Fenêtre active uniquement. L’interface relit les caches distants sans ouvrir de connexion SSH. Après un échec, les tentatives sont espacées d’au moins deux minutes."
+      ).secondary()
+      Button("Restaurer les préférences d’affichage…") { restoring = true }
+        .disabled(store.busy)
+        .confirmationDialog(
+          "Rétablir l’affichage, les couleurs du terminal et désactiver l’actualisation automatique ?",
+          isPresented: $restoring
+        ) {
+          Button("Restaurer les valeurs par défaut") {
+            DisplayDefaults.reset(.standard)
+            custom = themes[0].1
+            if settings.theme != custom { store.refresh(theme: custom) }
+          }
+          Button("Annuler", role: .cancel) {}
+        }
+    }.onAppear {
+      if !DisplayDefaults.intervals.contains(interval) { interval = 0 }
+      startPage = DisplayDefaults.start(startPage).rawValue
+
     }
     Panel("Couleurs du terminal") {
       ForEach(themes, id: \.1) { name, value in
@@ -281,13 +329,29 @@ struct Pages: View {
         Text("La présence d’une copie ne garantit pas sa restauration.").secondary()
       }
     case .security:
-      InspectionList(group: data.security, security: true)
+      SecurityCenter { model in
+        InspectionList(group: data.security, security: true, monitor: model)
+        actions
+      }
     case .activity:
+      Button("Incidents et décisions de sécurité") { store.center(0) }.buttonStyle(
+        SignatureButton(kind: .plain))
       InspectionList(group: data.activity, security: false)
-    case .settings: Options(settings: data.settings)
+    case .settings:
+      Panel("Confidentialité et supervision") {
+        Button("Notifications générales et historique") {
+          store.workspace = WorkspaceAction(.notifications)
+        }.buttonStyle(SignatureButton(kind: .plain))
+        Text(
+          "Les alertes de tâches et les notifications de supervision par machine sont indépendantes. Les notifications Adaptive ne contiennent aucun détail du rapport."
+        ).secondary()
+        Button("Surveillance, notifications et verrouillage") { store.center(5) }.buttonStyle(
+          SignatureButton())
+      }
+      Options(settings: data.settings)
     case .terminal, .notebooks: EmptyView()
     }
-    if [.servers, .activity, .security].contains(store.page) { actions }
+    if [.servers, .activity].contains(store.page) { actions }
   }
   @ViewBuilder private var actions: some View {
     if !store.page.tools.isEmpty {

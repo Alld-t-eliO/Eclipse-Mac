@@ -362,33 +362,36 @@ pub fn decide(c: &Connection, a: &str, id: &str, kind: &str, note: &str, hours: 
     log(c, a, item, at)
 }
 pub fn metrics(c: &Connection, a: &str) -> R<Value> {
-    let rows = rows(c, "incidents", a, 1024)?;
     let mut counts = json!({});
     let mut by_rule = json!({});
-    let mut total = 0;
+    let mut total = 0i64;
     let mut n = 0;
-    for i in &rows {
-        let s = text(&i["status"]);
-        counts[s] = json!(counts[s].as_i64().unwrap_or(0) + 1);
-        if let Some(t) = i["closed"].as_i64().filter(|_| i["status"] == "resolved") {
-            total += t - num(i, "opened");
-            n += 1;
+    let mut incidents=sql(c.prepare("SELECT json_extract(body,'$.status'),json_extract(body,'$.opened'),json_extract(body,'$.closed') FROM incidents WHERE asset=?1 ORDER BY at DESC,rowid DESC LIMIT 1024"))?;
+    let mut stream = sql(incidents.query([a]))?;
+    while let Some(row) = sql(stream.next())? {
+        let status = sql(row.get::<_, Option<String>>(0))?.unwrap_or_default();
+        counts[&status] = json!(counts[&status].as_i64().unwrap_or_default() + 1);
+        if status == "resolved" {
+            if let Some(closed) = sql(row.get::<_, Option<i64>>(2))? {
+                total += closed - sql(row.get::<_, Option<i64>>(1))?.unwrap_or_default();
+                n += 1;
+            }
         }
     }
-    for d in store::rows(c, "user_decisions", a, 1024)? {
-        let k = text(&d["decision"]);
-        let r = text(&d["rule"]);
-        by_rule[r][k] = json!(by_rule[r][k].as_i64().unwrap_or(0) + 1);
+    let mut decisions=sql(c.prepare("SELECT json_extract(body,'$.rule'),json_extract(body,'$.decision') FROM user_decisions WHERE asset=?1 ORDER BY at DESC,rowid DESC LIMIT 1024"))?;
+    let mut stream = sql(decisions.query([a]))?;
+    while let Some(row) = sql(stream.next())? {
+        let rule = sql(row.get::<_, Option<String>>(0))?.unwrap_or_default();
+        let decision = sql(row.get::<_, Option<String>>(1))?.unwrap_or_default();
+        let count = &mut by_rule[rule][decision];
+        *count = json!(count.as_i64().unwrap_or_default() + 1);
     }
     let event_count: i64 = sql(c.query_row(
         "SELECT count(*) FROM (SELECT 1 FROM security_events WHERE asset=?1 LIMIT 2048)",
         [a],
         |row| row.get(0),
     ))?;
-    let sent = store::rows(c, "deliveries", a, 512)?
-        .iter()
-        .filter(|d| d["sent"] == true)
-        .count();
+    let sent:i64=sql(c.query_row("SELECT count(*) FROM (SELECT body FROM deliveries WHERE asset=?1 ORDER BY at DESC,rowid DESC LIMIT 512) WHERE json_type(body,'$.sent')='true'",[a],|r|r.get(0)))?;
     Ok(
         json!({"states":counts,"rules":by_rule,"notifications":sent,"mean_seconds":if n>0{Some(total/n)}else{None},"events":event_count}),
     )

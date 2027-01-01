@@ -160,7 +160,7 @@ pub fn verify(
     };
     let actual = Head {
         stamp: stamp(c)?.ok_or_else(|| store::Issue::Freshness("Génération absente").error())?,
-        digest: state::digest(image.ok_or_else(|| err("Mémoire absente"))?),
+        digest: store::image_digest(image.ok_or_else(|| err("Mémoire absente"))?),
     };
     if let Some(p) = &a.pending {
         if p != &actual {

@@ -36,12 +36,9 @@ pub fn configure(enable: bool) -> R {
     require(configured()? != enable, "État inchangé")?;
     if enable {
         let exe = crate::scheduler::installed();
-        require(
-            exe.canonicalize()? == exe
-                && state::digest(&fs::read(&exe)?)
-                    == state::digest(&fs::read(std::env::current_exe()?)?),
-            "Moteur installé différent",
-        )?;
+        require(exe.canonicalize()? == exe, "Commande liée")?;
+        crate::scheduler::verify_pair()?;
+        crate::scheduler::same_engine(&exe, &std::env::current_exe()?)?;
         use std::io::Write;
         let mut t = tempfile::NamedTempFile::new_in(p.parent().unwrap())?;
         t.write_all(&manifest()?)?;
@@ -79,9 +76,53 @@ pub(super) fn overloaded(c: &Connection) -> R<bool> {
     let slots:f64=sql(c.query_row("SELECT COALESCE(sum(5.0/json_extract(body,'$.interval')),0.0) FROM monitoring_settings WHERE json_extract(body,'$.enabled')=1",[],|row|row.get(0)))?;
     Ok(slots > LIMIT_PER_TICK as f64)
 }
+// Only consider deadlines inside this bounded activation. Legacy and failed
+// attempts keep the conservative finish-based delay.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Deadline {
+    pub nominal: i64,
+    pub earliest: i64,
+}
+pub(super) fn deadline(v: &Value, p: &Policy, now: i64) -> Deadline {
+    let period = p.interval * 60;
+    let finish = num(v, "attempt");
+    let start = num(v, "started");
+    let failures = num(v, "failures").clamp(0, 4);
+    let valid = start > 0 && start <= finish && num(v, "finished") == finish;
+    let base = if valid && failures == 0 {
+        start
+    } else {
+        finish
+    };
+    let earliest = if finish == 0 {
+        now
+    } else {
+        base.saturating_add(period * (1 << failures))
+    }
+    .max(p.pause);
+    let slot = num(v, "next_slot");
+    let nominal = if valid && failures == 0 && num(v, "period") == period && slot > 0 {
+        slot.min(earliest)
+    } else {
+        earliest
+    };
+    Deadline { nominal, earliest }
+}
 fn due(v: &Value, p: &Policy, now: i64) -> bool {
-    let delay = p.interval * 60 * (1i64 << num(v, "failures").clamp(0, 4));
-    p.enabled && p.pause <= now && now - num(v, "attempt") >= delay
+    p.enabled && p.pause <= now && deadline(v, p, now).earliest <= now
+}
+fn eligible(v: &Value, p: &Policy, now: i64) -> bool {
+    p.enabled && p.pause <= now && deadline(v, p, now).earliest < now + WINDOW as i64
+}
+pub(super) fn stamp(v: &mut Value, p: &Policy, when: Deadline, start: i64, end: i64) {
+    let period = p.interval * 60;
+    let lag = start.saturating_sub(when.nominal).max(0);
+    v["scheduled"] = json!(when.nominal);
+    v["started"] = json!(start);
+    v["finished"] = json!(end);
+    v["late_seconds"] = json!(lag);
+    v["period"] = json!(period);
+    v["next_slot"] = json!(start.saturating_add(period - lag % period));
 }
 fn connectivity(raw: &str) -> Option<bool> {
     if raw.lines().any(|l| {
@@ -113,7 +154,12 @@ fn link(c: &Connection, ids: &[&str], online: bool, now: i64) -> R {
             if !due(&v, &p, now) {
                 continue;
             }
-            v["attempt"] = json!(now);
+            // Local link loss did not start an SSH probe. Keep the true last
+            // attempt and retry when connectivity returns, without duplicate rows.
+            if v["state"] == "Réseau local indisponible" {
+                continue;
+            }
+            v["network_deferred"] = json!(now);
             v["trusted"] = json!(false);
             v["state"] = json!("Réseau local indisponible");
             correlation::network(c, a, now)?;
@@ -141,7 +187,7 @@ pub fn tick() -> R {
             let a = text(&target["id"]);
             let v = last(c, "assets", a)?;
             let p = Policy::load(c, a)?;
-            if due(&v, &p, now) {
+            if eligible(&v, &p, now) {
                 plans.push(cycle::Plan::new(
                     c,
                     a,
@@ -156,7 +202,7 @@ pub fn tick() -> R {
     if plans.is_empty() {
         return Ok(());
     }
-    plans.sort_by_key(|p| p.attempt);
+    plans.sort_by_key(|p| (p.when.earliest, p.attempt));
     let ids: Vec<String> = plans
         .iter()
         .filter(|p| p.asset != "mac")
@@ -178,10 +224,23 @@ pub fn tick() -> R {
     while let Some((first, other)) =
         next_wave(&mut pending, LIMIT_PER_TICK - readings.len(), |p| p.deep)
     {
-        if !configured()? {
+        let ready = other.as_ref().map_or(first.when.earliest, |p| {
+            first.when.earliest.max(p.when.earliest)
+        });
+        let delay = ready.saturating_sub(clock()).max(0) as u64;
+        if began.elapsed().as_secs() + delay >= WINDOW {
+            break;
+        }
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(delay));
+        }
+        if clock() < ready || !configured()? {
             return Ok(());
         }
-        if began.elapsed().as_secs() >= WINDOW || marker()? != initial {
+        if began.elapsed().as_secs() >= WINDOW
+            || !(0..WINDOW as i64).contains(&(clock() - now))
+            || marker()? != initial
+        {
             break;
         }
         if let Some(other) = other {
@@ -214,7 +273,7 @@ pub fn tick() -> R {
         for reading in readings {
             let result = reading.and_then(|reading| {
                 check_target(&reading.plan.asset)?;
-                if clock() - reading.at >= reading.plan.policy.interval * 60 {
+                if !(0..reading.plan.policy.interval * 60).contains(&(clock() - reading.at)) {
                     return Err(store::Issue::Stale.error());
                 }
                 publish_one(c, reading)
@@ -261,14 +320,24 @@ pub(super) fn publish_one(
     let a = r.plan.asset.clone();
     let failure = r.failure;
     sql(c.execute_batch("SAVEPOINT machine"))?;
+    let finish = |stmt: &str| -> R {
+        if let Err(e) = sql(c.execute_batch(stmt)) {
+            // The outer transaction cannot publish a partially reverted machine.
+            if !c.is_autocommit() {
+                sql(c.execute_batch("ROLLBACK"))?;
+            }
+            return Err(e);
+        }
+        Ok(())
+    };
     match r.publish(c, false) {
         Ok((_, notify)) => {
-            sql(c.execute_batch("RELEASE machine"))?;
+            finish("RELEASE machine")?;
             Ok((a, notify, failure))
         }
         Err(e) => {
             if !c.is_autocommit() {
-                sql(c.execute_batch("ROLLBACK TO machine; RELEASE machine"))?;
+                finish("ROLLBACK TO machine; RELEASE machine")?;
             }
             Err(e)
         }
@@ -313,6 +382,9 @@ mod tests {
             last(&c, "relations", "two")?["members"]
         );
         assert_eq!(last(&c, "relations", "one")?["cause"], "Réseau local");
+        let deferred = last(&c, "assets", "one")?;
+        assert_eq!(num(&deferred, "attempt"), 0);
+        assert_eq!(num(&deferred, "network_deferred"), 1000);
         link(&c, &["one", "two"], false, 1100)?;
         assert_eq!(rows(&c, "incidents", "mac", 10)?.len(), 1);
         for at in [1200, 1200, 1300] {
@@ -330,6 +402,7 @@ mod tests {
 
 #[test]
 fn fleet_simulation() {
+    // Historical finish-based control for comparison with cadence_tests.
     use std::collections::VecDeque;
     for days in [1, 7, 30, 90] {
         for n in [1usize, 5, 10, 25, 50] {
@@ -393,3 +466,7 @@ fn fleet_simulation() {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "cadence_tests.rs"]
+mod cadence_tests;

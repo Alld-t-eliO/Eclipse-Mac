@@ -1,9 +1,13 @@
 use super::*;
 use std::collections::BTreeMap;
 fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    let i = v.len() / 2;
-    (v[i] + v[(v.len() - 1) / 2]) / 2.
+    let n = v.len();
+    let (left, upper, _) = v.select_nth_unstable_by(n / 2, f64::total_cmp);
+    if n % 2 == 1 {
+        *upper
+    } else {
+        (left.iter().copied().max_by(f64::total_cmp).unwrap() + *upper) / 2.
+    }
 }
 fn robust(v: &[f64]) -> Option<(f64, f64)> {
     if v.len() < 12 {
@@ -59,23 +63,13 @@ pub fn analyze(
     let context = context.as_str();
     let mut changes = BTreeMap::new();
     let mut stats = json!({});
-    let mut samples = profile["samples"].as_array().cloned().unwrap_or_default();
+    let mut samples = match profile.get_mut("samples").map(Value::take) {
+        Some(Value::Array(rows)) => rows,
+        None | Some(Value::Null) => Vec::new(),
+        _ => return Err(err("Profil statistique invalide")),
+    };
     samples.retain(|v| num(v, "at") >= at - p.window * 86400 && num(v, "at") <= at);
-    let mut learned = BTreeMap::<String, Vec<f64>>::new();
-    for row in &samples {
-        if let Some(obj) = row["values"].as_object() {
-            for (k, v) in obj {
-                // Storage belongs to the volume, not to the CPU activity class.
-                if k != "disk" && row["context"] != context {
-                    continue;
-                }
-                if let Some(n) = v.as_f64() {
-                    learned.entry(k.clone()).or_default().push(n);
-                }
-            }
-        }
-    }
-
+    let learned = history(&samples, context);
     let concern = correlation::concerning(c, a)? || !s.critical.is_empty();
     let eligible = trust && !concern && p.learning && p.maintenance <= at && gap >= 60;
     let complete = ["cpu", "ram", "disk"]
@@ -269,7 +263,7 @@ pub fn analyze(
         }
     }
     if p.learning {
-        profile["samples"] = json!(samples);
+        profile["samples"] = Value::Array(samples);
         profile["stats"] = stats;
         profile["context"] = json!(context);
         put(c, "behavior_profiles", a, "live", at, &profile)?;
@@ -309,5 +303,33 @@ mod tests {
         let mut v = vec![15.; 30];
         v.extend([100., 98., 90.]);
         assert_eq!(robust(&v), Some((15., 12.)));
+    }
+}
+
+fn history(samples: &[Value], context: &str) -> BTreeMap<String, Vec<f64>> {
+    let mut learned = BTreeMap::<String, Vec<f64>>::new();
+    for row in samples {
+        if let Some(obj) = row["values"].as_object() {
+            for (k, v) in obj {
+                // Storage belongs to the volume, not to the CPU activity class.
+                if k != "disk" && row["context"] != context {
+                    continue;
+                }
+                if let Some(n) = v.as_f64() {
+                    learned.entry(k.clone()).or_default().push(n);
+                }
+            }
+        }
+    }
+
+    learned
+}
+#[test]
+fn median_matches_ordered_reference() {
+    for n in 1..=512 {
+        let mut v = (0..n).map(|i| ((i * 137) % 57) as f64).collect::<Vec<_>>();
+        let m = median(v.clone());
+        v.sort_by(f64::total_cmp);
+        assert_eq!(m, (v[n / 2] + v[(n - 1) / 2]) / 2.);
     }
 }

@@ -54,6 +54,18 @@ struct ScreenFrame: Decodable {
       frame = .failure("Moteur introuvable")
       return
     }
+    if action.installed {
+      guard let embedded = Bundle.main.url(forAuxiliaryExecutable: "eclipse-engine"),
+        (try? exe.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).map({
+          $0.isRegularFile == true && $0.isSymbolicLink == false
+        }) == true,
+        FileManager.default.contentsEqual(atPath: exe.path, andPath: embedded.path)
+      else {
+        frame = .failure(
+          "Commande installée absente ou différente du moteur embarqué. Vérifie l’installation.")
+        return
+      }
+    }
     process.executableURL = exe
     process.arguments = action.args
     process.standardInput = input

@@ -52,6 +52,9 @@ enum NoteRecovery {
     } catch { throw VaultFailure("Phrase incorrecte ou archive altérée. Aucune restauration.") }
   }
   static func export(_ items: [Notebook], to url: URL, salt: Data, key: SymmetricKey) throws {
+    try publish(prepare(items, salt: salt, key: key), to: url)
+  }
+  static func prepare(_ items: [Notebook], salt: Data, key: SymmetricKey) throws -> Data {
     guard salt.count == saltSize else { throw VaultFailure("Sel incorrect.") }
     var clear = try NoteVault.encode(items)
     defer { clear.resetBytes(in: clear.indices) }
@@ -63,6 +66,9 @@ enum NoteRecovery {
     guard try open(payload, key: key) == items else {
       throw VaultFailure("Vérification de l’archive impossible.")
     }
+    return payload
+  }
+  static func publish(_ payload: Data, to url: URL) throws {
     let dir = try NoteIO.directory(url.deletingLastPathComponent())
     defer { Darwin.close(dir) }
     try NoteIO.write(payload, to: url.lastPathComponent, in: dir, exclusive: true)

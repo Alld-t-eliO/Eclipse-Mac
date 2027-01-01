@@ -18,7 +18,7 @@ if [[ ! -e "$app" && -e "$legacy" ]]; then previous="$legacy"; fi
 test ! -L "$app"
 test ! -L "$previous"
 if [[ -e "$previous" ]]; then
- [[ -O "$previous" && "$(plutil -extract CFBundleIdentifier raw "$previous/Contents/Info.plist")" == local.eclipse.desktop.signature ]]
+ [[ -O "$previous" && "$(plutil -extract CFBundleIdentifier raw "$previous/Contents/Info.plist")" == local.aegon.eclipse.signature ]]
 fi
 backup=$(mktemp -d "$base/before-signature.XXXXXXXX")
 echo "$backup"

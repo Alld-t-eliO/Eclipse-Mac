@@ -16,7 +16,7 @@ struct Palette: View {
     } else if let tool = Tool.allCases.first(where: { $0.title == title }) {
       store.afterPalette = WorkspaceAction(tool)
     } else {
-      store.refresh()
+      store.refreshVisible(manual: true)
     }
   }
   var body: some View {
@@ -68,6 +68,8 @@ struct Root: View {
   @Environment(\.accessibilityReduceMotion) var reduced
   @Environment(\.scenePhase) var phase
   @AppStorage("compact") var compact = false
+  @AppStorage("refreshWake") var refreshWake = false
+  @LocalState var wakePending = false
   @AppStorage("interval") var interval = 0
   @LocalState var profile = LocalProfile()
   @LocalState var showProfile = false
@@ -111,7 +113,7 @@ struct Root: View {
             if !small {
               VStack(alignment: .leading, spacing: 3) {
                 Text(profile.display).foregroundStyle(Ink.text).lineLimit(1)
-                Text("Eclipse " + (store.snapshot?.version ?? "")).secondary()
+                Text("Eclipse " + (store.snapshot?.version ?? "") + " · Aegon").secondary()
                   .lineLimit(1)
               }
               Spacer(minLength: 0)
@@ -168,52 +170,54 @@ struct Root: View {
             if store.page == .notebooks {
               NotebooksPage().padding(20).transition(.identity)
             } else {
-            ScrollView {
-              VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                  VStack(alignment: .leading, spacing: 6) {
-                    Text(store.page.title).font(.system(size: 26, weight: .semibold)).tracking(-0.7)
-                    Text(store.page.hint).foregroundStyle(Ink.muted)
-                  }
-                  Spacer()
-                  Button {
-                    store.refresh()
-                  } label: {
-                    Label(
-                      store.busy
-                        ? "Lecture…"
-                        : ([.servers,.docker].contains(store.page) ? "Relire les profils" : "Actualiser"),
-                      systemImage: "arrow.clockwise")
-                  }.disabled(store.busy).keyboardShortcut("r")
-                }.padding(.bottom, 6)
-                if let failure = store.failure {
-                  Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(Ink.red)
-                    .card()
-                }
-                if let data = store.snapshot {
-                  Pages(data: data, width: g.size.width - 48)
+              ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
                   HStack {
-                    if let date = store.updated {
-                      Text("Lecture locale à " + date.formatted(date: .omitted, time: .standard))
+                    VStack(alignment: .leading, spacing: 6) {
+                      Text(store.page.title).font(.system(size: 26, weight: .semibold)).tracking(
+                        -0.7)
+                      Text(store.page.hint).foregroundStyle(Ink.muted)
                     }
                     Spacer()
                     Button {
-                      showProfile = true
+                      store.refreshVisible(manual: true)
                     } label: {
-                      HStack(spacing: 7) {
-                        Avatar(profile: profile, side: 24)
-                        Text("Mon profil")
-                        Image(systemName: "chevron.right").font(.caption)
+                      Label(
+                        store.busy
+                          ? "Lecture…"
+                          : ([.servers, .docker].contains(store.page)
+                            ? "Relire les profils" : "Actualiser"),
+                        systemImage: "arrow.clockwise")
+                    }.disabled(store.busy).keyboardShortcut("r")
+                  }.padding(.bottom, 6)
+                  if let failure = store.failure, store.page != .security || store.snapshot == nil {
+                    Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(Ink.red)
+                      .card()
+                  }
+                  if let data = store.snapshot {
+                    Pages(data: data, width: g.size.width - 48)
+                    HStack {
+                      if let date = store.visibleDate {
+                        Text("Lecture locale à " + date.formatted(date: .omitted, time: .standard))
                       }
-                    }.buttonStyle(SignatureButton(kind: .plain)).disabled(!profileReady)
-                  }.secondary()
-                } else if store.busy {
-                  ProgressView("Lecture des données locales…").frame(maxWidth: .infinity).padding(
-                    40)
-                }
-              }.padding(24)
-            }.id(store.page).transition(
-              reduced ? .identity : .opacity.combined(with: .offset(y: 4)))
+                      Spacer()
+                      Button {
+                        showProfile = true
+                      } label: {
+                        HStack(spacing: 7) {
+                          Avatar(profile: profile, side: 24)
+                          Text("Mon profil")
+                          Image(systemName: "chevron.right").font(.caption)
+                        }
+                      }.buttonStyle(SignatureButton(kind: .plain)).disabled(!profileReady)
+                    }.secondary()
+                  } else if store.busy {
+                    ProgressView("Lecture des données locales…").frame(maxWidth: .infinity).padding(
+                      40)
+                  }
+                }.padding(24)
+              }.id(store.page).transition(
+                reduced ? .identity : .opacity.combined(with: .offset(y: 4)))
             }
           }
         }
@@ -256,14 +260,38 @@ struct Root: View {
       }
       .sheet(item: $store.workspace) { action in Workspace(action: action).environmentObject(store)
       }
+      .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification))
+    { _ in NoteSession.drain() }
       .onAppear { if store.snapshot == nil { store.refresh() } }
+      .onReceive(
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+      ) { _ in
+        if refreshWake && DisplayDefaults.refreshDelay(interval, failed: false) != nil {
+          if phase == .active && NSApp.isActive {
+            store.refreshVisible()
+          } else {
+            wakePending = true
+          }
+        }
+      }
       .task(id: "\(interval)-\(phase)") {
-        guard [30, 60, 300].contains(interval), phase == .active else { return }
+        guard phase == .active, DisplayDefaults.refreshDelay(interval, failed: false) != nil else {
+          return
+        }
+        if wakePending && refreshWake {
+          wakePending = false
+          store.refreshVisible()
+        }
         while !Task.isCancelled {
-          do { try await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000) } catch {
+          do {
+            try await Task.sleep(
+              nanoseconds: UInt64(
+                DisplayDefaults.refreshDelay(interval, failed: store.failure != nil) ?? 300)
+                * 1_000_000_000)
+          } catch {
             return
           }
-          if NSApp.isActive { store.refresh() }
+          if NSApp.isActive && !Task.isCancelled { store.refreshVisible() }
         }
       }
   }

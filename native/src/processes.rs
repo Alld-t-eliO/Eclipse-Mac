@@ -72,8 +72,7 @@ mod mac {
         let detail = crate::state::text(&f["detail"]);
         let network = f["title"] == "network";
         require(
-            (f["level"] == "WARNING" && (network || f["title"] == "processes"))
-                || (network && f["level"] == "REVIEW"),
+            f["level"] == "WARNING" && (network || f["title"] == "processes"),
             "Aucun processus associé",
         )?;
         let pid = detail
@@ -350,9 +349,6 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) use mac::inspect;
-
 #[cfg(test)]
 mod history_tests {
     use super::*;
@@ -371,3 +367,6 @@ mod history_tests {
         assert!(h.report(30).unwrap().contains("RAM 1.0 Mio"));
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use mac::inspect;

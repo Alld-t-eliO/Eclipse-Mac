@@ -74,22 +74,7 @@ pub fn open() -> R {
                 }
             }
             "a" | "e" if rows.is_empty() => page("Aucun résultat")?,
-            "a" => {
-                let details = data
-                    .iter()
-                    .filter(|e| (!actions || e.user_action) && matches(e, &query, status))
-                    .map(|e| {
-                        let d = crate::diagnostics::activity(&e.event, e.success);
-                        format!(
-                            "{}\n  {} · {}",
-                            e.summary,
-                            crate::state::text(&d["explanation"]),
-                            crate::state::text(&d["next"])
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                crate::show_pages(&details.join("\n"))?
-            }
+            "a" => crate::show_pages(&rows.join("\n"))?,
             "e" => page(&export(&rows)?)?,
             "r" => (count, data) = audit::entries(usize::MAX)?,
             _ => {}

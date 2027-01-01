@@ -25,6 +25,23 @@ pub fn sql<T>(v: rusqlite::Result<T>) -> R<T> {
         _ => err("Mémoire SQLite indisponible ou invalide"),
     })
 }
+// The sealed image is hashed twice per publication. Keep the existing
+// lowercase SHA-256 representation, using the linked OpenSSL implementation.
+pub(super) fn image_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in openssl::sha::sha256(bytes) {
+        write!(hex, "{byte:02x}").expect("String write");
+    }
+    hex
+}
+#[test]
+fn image_digest_compatibility() {
+    for n in [0, 1, 55, 64, 65537, 1048576] {
+        let data = vec![0xab; n];
+        assert_eq!(image_digest(&data), state::digest(&data));
+    }
+}
 fn crypt(data: &[u8], key: &[u8], seal: bool) -> R<Vec<u8>> {
     require(key.len() == 32, "Clé indisponible")?;
     let fail = || Issue::Authentication.error();
@@ -91,8 +108,9 @@ fn verify(f: &File, dir: bool) -> R {
                 m.is_file() && m.nlink() == 1
             },
         "Permissions non privées",
-    )?;
-    acl(f)
+    )
+    .map_err(|_| Issue::Permission.error())?;
+    acl(f).map_err(|_| Issue::Permission.error())
 }
 // Exact byte comparison with bounded scratch space, plus the same file identity checks as read().
 fn matches_image(path: &Path, expected: &[u8]) -> R<bool> {
@@ -177,6 +195,18 @@ pub(super) enum Issue {
     Storage,
 }
 impl Issue {
+    pub fn public_failure(self) -> bool {
+        matches!(
+            self,
+            Self::Stale
+                | Self::Permission
+                | Self::Busy
+                | Self::Capacity
+                | Self::Disk
+                | Self::Corrupt
+                | Self::Interrupted
+        )
+    }
     pub fn code(self) -> &'static str {
         match self {
             Self::Busy => "busy",
@@ -287,6 +317,11 @@ pub fn access<T>(
     require(create || exists, "Mémoire absente")?;
     // The OS may ask the owner for access. Never hold the session during UI.
     let result = if interactive {
+        let image = if exists {
+            Some(dir.join("memory.sealed").symlink_metadata()?)
+        } else {
+            None
+        };
         drop(held);
         let key = guard::monitor_key(!exists, true).map_err(|e| Issue::keychain("key", e))?;
         let initial = Keychain { interactive: true }
@@ -295,6 +330,10 @@ pub fn access<T>(
         let _held = session(&dir)?;
         if exists != present()? {
             return Err(Issue::Stale.error());
+        }
+        if let Some(old) = image {
+            crate::files::verify_source(&old, &dir.join("memory.sealed").symlink_metadata()?)
+                .map_err(|_| Issue::Stale.error())?;
         }
         // Verify this operation's anchor against the authenticated image under lock.
         // Writes still require a fresh, noninteractive compare-and-swap.
@@ -337,7 +376,7 @@ pub fn token() -> R<String> {
     let dir = root();
     private(&dir)?;
     let _lock = session(&dir)?;
-    Ok(state::digest(&read(&dir.join("memory.sealed"))?))
+    Ok(image_digest(&read(&dir.join("memory.sealed"))?))
 }
 pub fn recover(expected: &str) -> R {
     let dir = root();
@@ -389,7 +428,7 @@ fn checked<T>(
             )?;
         }
         require(
-            update && prior.as_deref().is_some_and(|b| state::digest(b) == token),
+            update && prior.as_deref().is_some_and(|b| image_digest(b) == token),
             "Image modifiée depuis la confirmation",
         )?;
         anchor
@@ -433,7 +472,7 @@ fn checked<T>(
         )?;
         let head = Head {
             stamp,
-            digest: state::digest(&data),
+            digest: image_digest(&data),
         };
         let staged = Anchor {
             current: anchor.as_ref().and_then(|a| a.current.clone()),

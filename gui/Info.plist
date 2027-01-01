@@ -1,13 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>Eclipse</string>
-<key>CFBundleIdentifier</key><string>local.eclipse.desktop.signature</string>
+<key>CFBundleIdentifier</key><string>local.aegon.eclipse.signature</string>
 <key>CFBundleIconFile</key><string>Eclipse.icns</string>
+<key>CFBundleGetInfoString</key><string>Eclipse 2.1.0-rc.3</string>
 <key>CFBundleDisplayName</key><string>Eclipse</string>
 <key>CFBundleName</key><string>Eclipse</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>2.0.0</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>2.1.0</string>
+<key>CFBundleVersion</key><string>5</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>CFBundleDevelopmentRegion</key><string>fr</string>
 <key>NSHighResolutionCapable</key><true/>

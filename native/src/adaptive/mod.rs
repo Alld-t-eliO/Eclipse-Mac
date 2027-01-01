@@ -131,6 +131,9 @@ fn filtered(c: &Connection, a: &str) -> R<Value> {
     if asset.is_null() {
         asset = json!({"state":"unverified"})
     }
+    if p.enabled {
+        asset["next_due"] = json!(agent::deadline(&asset, &p, clock()).earliest);
+    }
     asset["stale"] = json!(
         num(&asset, "last") == 0
             || !(0..=p.interval * 120).contains(&(clock() - num(&asset, "last")))
@@ -159,6 +162,18 @@ fn filtered(c: &Connection, a: &str) -> R<Value> {
     }
     let mut incidents = rows(c, "incidents", a, 512)?;
     let now = clock();
+    let mut capacity = budget::status(c, a, &p)?;
+    let mut window_samples = 0;
+    let mut oldest = now;
+    for row in profile["samples"].as_array().into_iter().flatten() {
+        let t = num(row, "at");
+        if (now - p.window * 86400..=now).contains(&t) {
+            window_samples += 1;
+            oldest = oldest.min(t);
+        }
+    }
+    capacity["window_samples"] = json!(window_samples);
+    capacity["oldest_age"] = json!(now - oldest);
     let mut decisions = rows(c, "user_decisions", a, 256)?;
     let mut exceptions = rows(c, "exceptions", a, 256)?;
     for i in &mut incidents {
@@ -185,7 +200,7 @@ fn filtered(c: &Connection, a: &str) -> R<Value> {
         }
     }
     Ok(
-        json!({"schema":1,"overloaded":agent::overloaded(c)?,"capacity_info":budget::status(c,a,&p)?,"asset":asset,"id":a,"policy":p,"versions":versions,"inventory":inventory,
+        json!({"schema":1,"overloaded":agent::overloaded(c)?,"capacity_info":capacity,"asset":asset,"id":a,"policy":p,"versions":versions,"inventory":inventory,
  "scan_states":if a=="mac"{json!(reviews::scan_states(c)?)}else{Value::Null},"relations":rows(c,"relations",a,128)?,"delivery":last(c,"deliveries",a)?["state"],"sequence":freshness::stamp(c)?.map(|s|s.sequence),"incidents":incidents,"events":rows(c,"security_events",a,512)?,"decisions":decisions,"exceptions":exceptions,
  "profile":profile["stats"],"context":profile["context"],"observations":rows(c,"observations",a,96)?,
  "metrics":events::cached_metrics(c,a)?}),
@@ -424,14 +439,7 @@ pub fn dispatch() -> R {
             Ok(v) => v,
             Err(e) => {
                 let issue = store::Issue::from_error(&e);
-                if !matches!(
-                    issue,
-                    store::Issue::Capacity
-                        | store::Issue::Disk
-                        | store::Issue::Interrupted
-                        | store::Issue::Busy
-                        | store::Issue::Corrupt
-                ) {
+                if !issue.public_failure() {
                     return Err(e);
                 }
                 json!({"error":issue.to_string()})
@@ -445,7 +453,7 @@ pub fn dispatch() -> R {
     let response = action(input);
     let value=response.unwrap_or_else(|e|{
         let issue=store::Issue::from_error(&e);
-        if matches!(issue,store::Issue::Busy|store::Issue::Capacity|store::Issue::Disk|store::Issue::Corrupt|store::Issue::Interrupted){
+        if issue.public_failure(){
            json!({"error":issue.to_string()})
         }else{ json!({"error":"Accès refusé ou opération indisponible. Vérifie Touch ID, le profil, le stockage et la date du relevé."}) }
     });
@@ -495,6 +503,17 @@ pub fn summary() -> R<String> {
                 "Mémoire occupée {} Kio · historique plafonné à {} relevés",
                 space["used"].as_i64().unwrap_or_default() / 1024,
                 space["effective"]
+            ));
+            lines.push(format!(
+                "{} mesures brutes · {} espacées depuis le suivi · {} Kio disponibles{}",
+                space["raw"],
+                space["thinned"],
+                num(&space, "remaining") / 1024,
+                if space["limited"] == true {
+                    " · rétention intégrale impossible"
+                } else {
+                    ""
+                }
             ));
             let obs = last(c, "observations", a)?;
             if let Some(admission) = obs["admission"].as_object() {

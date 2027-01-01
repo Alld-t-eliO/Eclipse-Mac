@@ -39,7 +39,8 @@ struct InspectionResult: Decodable {
 extension Record {
   var severityLabel: String {
     [
-      "WARNING": "Attention", "UNKNOWN": "Non vérifié", "INFO": "Information",
+      "REVIEW": "À examiner", "WARNING": "Attention", "UNKNOWN": "Non vérifié",
+      "INFO": "Information",
       "CRITICAL": "Critique", "ERROR": "Erreur",
     ][status] ?? status
   }
@@ -112,7 +113,9 @@ extension Record {
     ][event] ?? label
   }
   var processAlert: Bool {
-    finding != nil && status == "WARNING" && ["network", "processes"].contains(title)
+    finding != nil
+      && ((status == "WARNING" && ["network", "processes"].contains(title))
+        || (status == "REVIEW" && title == "network"))
   }
   var summaryLine: String {
     if title == "network", processAlert, let evidence {
@@ -127,6 +130,7 @@ extension Record {
 struct InspectionList: View {
   let group: GroupData
   let security: Bool
+  var monitor: MonitorModel? = nil
   @EnvironmentObject var store: Store
   @LocalState var query = ""
   @LocalState var category = ""
@@ -151,7 +155,10 @@ struct InspectionList: View {
     Panel(security ? "Contrôles du Mac" : "Journal des événements") {
       if security {
         HStack {
-          Text(group.at.map(Record.dateLabel) ?? "Aucun rapport").secondary()
+          Text(
+            group.at.map(Record.dateLabel)
+              ?? (group.error == nil ? "Aucun rapport" : "Rapport indisponible")
+          ).secondary()
           Spacer()
           Button(scan.busy ? "Analyse en cours…" : "Analyser ce Mac") {
             scan.run(["scan"]) { _ in store.refresh() }
@@ -180,7 +187,9 @@ struct InspectionList: View {
         }
         Text("\(rows.count) / \(group.items.count)").secondary().fixedSize()
       }.labelsHidden().controlSize(.small)
-      InspectorRows(items: rows, error: group.error, date: group.at)
+      InspectorRows(
+        items: rows, error: group.error, date: group.at, monitor: monitor,
+        states: monitor?.snapshot?.scan_states ?? [:])
     }
   }
 }
@@ -194,6 +203,7 @@ struct SelectedRecord: Identifiable {
 struct InspectorRows: View {
   let items: [Record]
   let error, date: String?
+  var monitor: MonitorModel? = nil, states: [String: String] = [:]
   @LocalState var selection: SelectedRecord?
   var body: some View {
     LazyVStack(spacing: 4) {
@@ -218,20 +228,29 @@ struct InspectorRows: View {
             }
             Spacer()
             if date != nil || items.count > 3 { Text(item.category).secondary() }
+            if let id = item.revision, let state = states[id] {
+              Text(reviewLabel(state)).secondary()
+            }
             Badge(text: item.severityLabel, color: Ink.tone(item.tone))
             Image(systemName: "chevron.right").foregroundStyle(Ink.cyan)
           }.padding(.vertical, 7)
         }.buttonStyle(SignatureButton(kind: .plain))
       }
-    }.sheet(item: $selection) { selected in RecordDetail(item: selected.row, date: selected.date) }
+    }.sheet(item: $selection) { selected in
+      RecordDetail(item: selected.row, date: selected.date, monitor: monitor)
+    }
   }
 }
 
 struct RecordDetail: View {
+  @AppStorage("technical") private var technical = false
   @Environment(\.dismiss) var dismiss
   @EnvironmentObject var store: Store
   let item: Record
   let date: String?
+  var monitor: MonitorModel? = nil
+  @LocalState var decision = "watch"
+  @LocalState var note = ""
   @StateObject var request = Inspection()
   @LocalState var phrase = ""
   var body: some View {
@@ -246,8 +265,40 @@ struct RecordDetail: View {
         VStack(alignment: .leading, spacing: 14) {
           Text(verbatim: item.displayTitle).font(.system(size: 21, weight: .semibold))
           Text(date.map(Record.dateLabel) ?? item.subtitle).secondary()
+          if let d = item.diagnostic { DiagnosticText(info: d) }
+          if item.finding == nil {
+            Text(
+              item.context?.first(where: { $0.hasPrefix("Profil · ") })
+                ?? "Cible non précisée dans cette entrée."
+            ).secondary()
+          }
+          if let model = monitor, model.local, let revision = item.revision,
+            ["REVIEW", "WARNING"].contains(item.status), item.finding != nil
+          {
+            let previous = model.snapshot?.scan_states?[revision] ?? "pending"
+            Text("Qualification · " + reviewLabel(previous)).heading()
+            Text(
+              "Cette décision vise uniquement le constat enregistré. La prochaine analyse réexamine le composant. Les références et la surveillance restent inchangées."
+            ).secondary()
+            Picker("Décision", selection: $decision) {
+              ForEach(
+                ["legitimate", "false_positive", "watch", "later", "confirmed", "revoke"],
+                id: \.self
+              ) { key in Text(reviewLabel(key)).tag(key) }
+            }
+            TextField("Justification sans données sensibles", text: $note)
+            Button("Enregistrer avec Touch ID") {
+              guard model.local else { return }
+              model.run(
+                "scan-decision",
+                ["id": revision, "previous": previous, "decision": decision, "note": note])
+              dismiss()
+            }.disabled(
+              note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || note.utf8.count > 512
+                || model.busy)
+          }
           if let finding = item.finding {
-            Text("Constat · " + finding).heading()
+            if technical { Text("Constat · " + finding).heading() }
             Text(verbatim: item.evidence ?? "Détail indisponible").font(
               .system(.body, design: .monospaced)
             ).textSelection(.enabled).card()

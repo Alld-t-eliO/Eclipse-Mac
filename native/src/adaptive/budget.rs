@@ -29,9 +29,23 @@ pub fn status(c: &Connection, a: &str, p: &Policy) -> R<Value> {
     let n = machines(c, a)?;
     let share = quota(n);
     let effective = p.capacity.min(share);
+    let (raw, span): (i64, i64) = sql(c.query_row(
+        "SELECT count(*),coalesce(max(at)-min(at),0) FROM observations WHERE asset=?1",
+        [a],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ))?;
+    let reduced: i64 = sql(c.query_row(
+        "SELECT coalesce(max(json_extract(body,'$.thinned')),0) FROM assets WHERE asset=?1",
+        [a],
+        |r| r.get(0),
+    ))?;
+    let wanted = (p.retention * 1440 + p.interval - 1) / p.interval;
+
     Ok(
         json!({"used":used,"image":image,"limit":CAP,"machines":n,"share":share,"effective":effective,
- "estimate":(p.retention*1440/p.interval).min(effective)*ROW_ESTIMATE,
+ "estimate":wanted.min(effective)*ROW_ESTIMATE,
+ "remaining":CAP-used,"raw":raw,"span_seconds":span,"thinned":reduced,"requested":wanted,"limited":wanted>effective,
+ "window_limited":p.window*1440>effective*p.interval,
  "pressure":used>=WATERMARK || n*RECENT*ROW_ESTIMATE>HISTORY}),
     )
 }
@@ -54,6 +68,7 @@ fn count(c: &Connection, a: &str) -> R<i64> {
 // Select actual samples, never averaged or fabricated values. Keep both extremes
 // of each metric in each older block when possible. The newest 96 are untouched.
 fn thin(c: &Connection, a: &str, mut total: i64, target: i64) -> R {
+    let original = total;
     while total > target {
         let take = ((total - target).max(12) * 2).min(total - RECENT).min(512);
         let mut q=sql(c.prepare_cached("SELECT rowid,json_extract(body,'$.raw.cpu'),json_extract(body,'$.raw.ram'),json_extract(body,'$.raw.disk') FROM observations WHERE asset=?1 ORDER BY at,rowid LIMIT ?2"))?;
@@ -103,6 +118,10 @@ fn thin(c: &Connection, a: &str, mut total: i64, target: i64) -> R {
             )?;
         }
         total -= n as i64;
+    }
+    // Diagnostic counter only. Never rewrite a profile or create an asset.
+    if original > total {
+        sql(c.execute("UPDATE assets SET body=json_set(body,'$.thinned',coalesce(json_extract(body,'$.thinned'),0)+?2) WHERE asset=?1 AND id='current'",params![a,original-total]))?;
     }
     Ok(())
 }

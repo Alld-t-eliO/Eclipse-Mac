@@ -26,18 +26,22 @@ struct VaultFailure: LocalizedError {
 
 // Only the GUI owns the protected key reference. The private key never leaves the Secure Enclave.
 enum NoteKeys {
-  private static let service = "local.eclipse.desktop.private-notebooks.v1"
-  private static let query: [String: Any] = [
-    kSecClass as String: kSecClassGenericPassword,
-    kSecAttrAccount as String: "notebooks",
-    kSecAttrService as String: service,
-    kSecAttrSynchronizable as String: false,
-  ]
+  private static let notesService = "local.aegon.eclipse.private-notebooks.v1"
   private struct Reference: Codable {
     let enclave: Data
     let peer: Data
   }
-  static func unlock(existing: Bool, context: LAContext) throws -> SymmetricKey {
+  static func unlock(existing: Bool, context: LAContext, report: Bool = false) throws
+    -> SymmetricKey
+  {
+    let service = report ? "local.eclipse.reports.enclave.v1" : notesService
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrAccount as String: report ? "reports" : "notebooks",
+      kSecAttrService as String: service,
+      kSecAttrSynchronizable as String: false,
+    ]
+
     guard context.biometryType == .touchID else { throw VaultFailure("Touch ID requis.") }
     var search = query
     search[kSecReturnData as String] = true
@@ -70,7 +74,8 @@ enum NoteKeys {
       outputByteCount: 32)
     if status == errSecItemNotFound {
       var entry = query
-      entry[kSecAttrLabel as String] = "Eclipse · Bloc-notes privé"
+      entry[kSecAttrLabel as String] =
+        report ? "Eclipse · Rapports confidentiels" : "Eclipse · Bloc-notes privé"
       entry[kSecValueData as String] = try PropertyListEncoder().encode(
         Reference(enclave: secret.dataRepresentation, peer: peer.x963Representation))
       guard SecItemAdd(entry as CFDictionary, nil) == errSecSuccess else {

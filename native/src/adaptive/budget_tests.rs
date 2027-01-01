@@ -51,6 +51,18 @@ fn shared_limits_and_policy_changes() -> R {
     let values = rows(&c, "observations", "b", 600)?;
     assert!(values.len() <= 409 && values.iter().any(|v| v["raw"]["cpu"] == 99));
     assert_eq!(&values[..96], recent);
+    for days in [7, 30, 90] {
+        let policy = Policy {
+            window: days,
+            retention: days,
+            ..p.clone()
+        };
+        let observed = status(&c, "b", &policy)?;
+        assert_eq!(num(&observed, "raw"), values.len() as i64);
+        assert_eq!(num(&observed, "thinned"), 512 - values.len() as i64);
+        assert_eq!(observed["window_limited"], true);
+        assert_eq!(num(&observed, "used") + num(&observed, "remaining"), CAP);
+    }
     p.retention = 7;
     rotate(&c, "b", &p, 8 * 86400)?;
     assert!(rows(&c, "observations", "b", 1)?.is_empty());

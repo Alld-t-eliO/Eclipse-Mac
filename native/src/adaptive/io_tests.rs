@@ -184,3 +184,34 @@ fn publication_cost() -> R {
     }
     Ok(())
 }
+
+#[test]
+fn aggregate_windows() -> R {
+    let c = connection(None)?;
+    for i in 0..1025 {
+        let id = i.to_string();
+        put(
+            &c,
+            "incidents",
+            "test",
+            &id,
+            i,
+            &json!({"status":"resolved","opened":i,"closed":i+7}),
+        )?;
+        put(
+            &c,
+            "user_decisions",
+            "test",
+            &id,
+            i,
+            &json!({"rule":"demo","decision":"watch"}),
+        )?;
+        put(&c, "deliveries", "test", &id, i, &json!({"sent":i%2==0}))?;
+    }
+    assert_eq!(
+        events::metrics(&c, "test")?,
+        json!({"states":{"resolved":1024},"rules":{"demo":{"watch":1024}},"notifications":256,"mean_seconds":7,"events":0})
+    );
+    assert_eq!(events::metrics(&c, "other")?["states"], json!({}));
+    Ok(())
+}

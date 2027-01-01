@@ -48,13 +48,17 @@ struct SignatureButton: ButtonStyle {
       .animation(reduced ? nil : .easeOut(duration: 0.09), value: configuration.isPressed)
   }
 }
-extension View {
-  func card() -> some View {
-    padding(18).frame(maxWidth: .infinity, alignment: .leading).background(
+private struct CardStyle: ViewModifier {
+  @AppStorage("dense") var dense = false
+  func body(content: Content) -> some View {
+    content.padding(dense ? 12 : 18).frame(maxWidth: .infinity, alignment: .leading).background(
       Ink.card, in: RoundedRectangle(cornerRadius: 14)
     ).overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Ink.edge)).shadow(
       color: .black.opacity(0.09), radius: 3, y: 2)
   }
+}
+extension View {
+  func card() -> some View { modifier(CardStyle()) }
   func secondary() -> some View { font(.system(size: 12)).foregroundStyle(Ink.muted) }
   func heading() -> some View {
     font(.system(size: 15, weight: .semibold)).foregroundStyle(Ink.text)

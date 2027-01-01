@@ -10,6 +10,74 @@ final class NoteSession: ObservableObject {
   @Published private(set) var dirty = false
   @Published var notice: String?
   private var vault: NoteVault?
+  // One running checkpoint and the editable state. Never queue every keystroke.
+  private static let writer = DispatchQueue(label: "Eclipse.notes.writer", qos: .userInitiated)
+  private var revision: UInt64 = 0
+  private var saving: UInt64?
+  private var closing = false
+  private static func waitForWriter() async {
+    await withCheckedContinuation { done in writer.async { done.resume() } }
+  }
+  func prepareTransfer() async -> Bool {
+    guard !busy, unlocked else { return false }
+    let ticket = generation
+    let edit = revision
+    if dirty {
+      checkpoint()
+      if let work = job {
+        await Self.waitForWriter()
+        finish(work)
+      }
+    }
+    return unlocked && !dirty && revision == edit && generation == ticket && !Task.isCancelled
+  }
+  func publishExport(_ payload: Data, to url: URL) async throws {
+    guard unlocked, !busy else { throw VaultFailure("Coffre verrouillé.") }
+    let ticket = generation
+    try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+      Self.writer.async { done.resume(with: Result { try NoteRecovery.publish(payload, to: url) }) }
+    }
+    guard generation == ticket, unlocked else { throw CancellationError() }
+  }
+  // Only writer mutates the vault and error. The main actor receives ownership
+  // after the completion hop or an explicit writer barrier in flush / lock.
+  private final class Checkpoint: @unchecked Sendable {
+    let store: NoteVault
+    init(_ store: NoteVault) { self.store = store }
+    var error: String?
+    func save(_ items: [Notebook]) {
+      do { try store.save(items, checkpoint: true) } catch {
+        self.error =
+          (error as? VaultFailure)?.errorDescription
+          ?? "Enregistrement impossible. Vérifie l’espace libre."
+      }
+    }
+  }
+  private var job: Checkpoint?
+  static func drain() { writer.sync {} }
+  private func finish(_ work: Checkpoint) {
+    guard job === work else { return }
+    let current = saving == revision
+    job = nil
+    saving = nil
+    if current {
+      failure = work.error
+      dirty = work.error != nil
+    } else if dirty && unlocked {
+      checkpoint()
+    }
+  }
+  func checkpoint() {
+    guard let store = vault, dirty, job == nil else { return }
+    firstEdit = nil
+    let work = Checkpoint(store)
+    job = work
+    saving = revision
+    Self.writer.async { [weak self, notes] in
+      work.save(notes)
+      DispatchQueue.main.async { [weak self] in self?.finish(work) }
+    }
+  }
   private(set) var generation = UUID()
   private var otherBytes = 0
   private var firstEdit: TimeInterval?
@@ -64,6 +132,8 @@ final class NoteSession: ObservableObject {
           .deviceOwnerAuthenticationWithBiometrics,
           localizedReason: auth.localizedReason), context === auth
       else { return }
+      await Self.waitForWriter()
+      guard context === auth, NSApp.isActive else { return }
       let (store, items) = try await Task.detached {
         let store = try NoteVault.open(context: auth)
         return (store, try store.read())
@@ -85,7 +155,7 @@ final class NoteSession: ObservableObject {
     idle?.cancel()
     idle = Task { [weak self] in
       try? await Task.sleep(for: .seconds(300))
-      if !Task.isCancelled { self?.lock() }
+      if !Task.isCancelled { self?.lock(background: true) }
     }
   }
 
@@ -95,7 +165,11 @@ final class NoteSession: ObservableObject {
     touch()
   }
 
-  func lock() {
+  func lock(background: Bool = false) {
+    if closing {
+      if !background { Self.drain() }
+      return
+    }
     context?.invalidate()
     context = nil
     busy = false
@@ -103,13 +177,37 @@ final class NoteSession: ObservableObject {
     pending?.cancel()
     guard let store = vault else { return }
     generation = UUID()
-    let saved = flush()
+    let items = notes
+    let needsWrite = dirty
+    let current = saving == revision ? job : nil
+    job = nil
+    saving = nil
     firstEdit = nil
     notice = nil
     vault = nil
     selected = nil
     notes = []
     dirty = false
+    guard needsWrite else {
+      failure = nil
+      return
+    }
+    let work = current ?? Checkpoint(store)
+    closing = true
+    busy = true
+    if current == nil { Self.writer.async { work.save(items) } }
+    if background {
+      Self.writer.async { [self] in
+        DispatchQueue.main.async { [self] in closed(work.store, work.error == nil) }
+      }
+    } else {
+      Self.drain()
+      closed(work.store, work.error == nil)
+    }
+  }
+  private func closed(_ store: NoteVault, _ saved: Bool) {
+    closing = false
+    busy = false
     if saved {
       failure = nil
     } else if store.memoryOnly {
@@ -126,6 +224,15 @@ final class NoteSession: ObservableObject {
   func flush() -> Bool {
     pending?.cancel()
     firstEdit = nil
+    if let work = job {
+      Self.drain()
+      if saving == revision {
+        finish(work)
+        return !dirty
+      }
+      job = nil
+      saving = nil
+    }
     return !dirty || commit(notes, checkpoint: true)
   }
 
@@ -144,20 +251,41 @@ final class NoteSession: ObservableObject {
     }
   }
 
-  func merge(_ items: [Notebook], legacy: Bool = false) throws -> Int {
-    guard let vault, flush() else { throw VaultFailure("Enregistre le coffre avant de continuer.") }
-    let merged = try NoteRecovery.merge(items, into: notes, legacy: legacy)
-    let added = merged.count - notes.count
-    if added == 0 { return 0 }
-    try vault.save(merged)
-    let verified = try vault.read()
-    guard verified == merged else { throw VaultFailure("Vérification de l’import impossible.") }
-    notes = verified
-    select(verified[verified.count - added].id)
+  func merge(_ items: [Notebook], legacy: Bool = false) async throws -> Int {
+    guard let vault, !busy, !dirty, job == nil else {
+      throw VaultFailure("Enregistre le coffre avant de continuer.")
+    }
+    let ticket = generation
+    let edit = revision
+    let work = Checkpoint(vault)
+    busy = true
+    defer { if generation == ticket { busy = false } }
+    let verified: [Notebook] = try await withCheckedThrowingContinuation { done in
+      Self.writer.async { [notes] in
+        done.resume(
+          with: Result {
+            let merged = try NoteRecovery.merge(items, into: notes, legacy: legacy)
+            if merged.count > notes.count {
+              try work.store.save(merged)
+              guard try work.store.read() == merged else {
+                throw VaultFailure("Vérification de l’import impossible.")
+              }
+            }
+            return merged
+          })
+      }
+    }
+    guard generation == ticket, revision == edit, unlocked else { throw CancellationError() }
+    let added = verified.count - notes.count
+    if added > 0 {
+      revision += 1
+      notes = verified
+      select(verified[verified.count - added].id)
+    }
     return added
   }
   func create() {
-    guard flush() else { return }
+    guard !busy, unlocked, flush() else { return }
     let item = Notebook()
     let next = [item] + notes
     if commit(next) {
@@ -167,7 +295,7 @@ final class NoteSession: ObservableObject {
   }
 
   func remove(_ id: UUID) {
-    guard id == selected, flush() else { return }
+    guard !busy, id == selected, flush() else { return }
     let next = notes.filter { $0.id != id }
     if commit(next) {
       notes = next
@@ -176,7 +304,7 @@ final class NoteSession: ObservableObject {
   }
 
   func edit(_ text: String, id: UUID) {
-    guard selected == id, let i = notes.firstIndex(where: { $0.id == id }) else { return }
+    guard !busy, selected == id, let i = notes.firstIndex(where: { $0.id == id }) else { return }
     var updated = notes[i]
     updated.text = text
     updated.modified = Date()
@@ -188,19 +316,20 @@ final class NoteSession: ObservableObject {
         return
       }
     }
+    revision += 1
     notes[i] = updated
     dirty = true
     touch()
     let now = ProcessInfo.processInfo.systemUptime
     if firstEdit == nil { firstEdit = now }
     if now - (firstEdit ?? now) > 1 {
-      _ = flush()
+      checkpoint()
       return
     }
     pending?.cancel()
     pending = Task { [weak self] in
       try? await Task.sleep(for: .milliseconds(350))
-      if !Task.isCancelled { _ = self?.flush() }
+      if !Task.isCancelled { self?.checkpoint() }
     }
   }
 }
@@ -210,15 +339,17 @@ struct NotebooksPage: View {
   @LocalState private var confirm = false
   @LocalState private var transfer: NoteAction?
   private func start(_ action: NoteAction) {
-    guard session.unlocked, session.flush() else { return }
-    if action == .export {
-      session.lock()
-      Task {
-        await session.unlock(export: true)
-        if session.unlocked && !session.dirty { transfer = action }
+    Task { @MainActor in
+      guard await session.prepareTransfer() else { return }
+      if action == .export {
+        session.lock(background: true)
+        Task {
+          await session.unlock(export: true)
+          if session.unlocked && !session.dirty { transfer = action }
+        }
+      } else {
+        transfer = action
       }
-    } else {
-      transfer = action
     }
   }
   var body: some View {
@@ -239,7 +370,7 @@ struct NotebooksPage: View {
             Image(systemName: "ellipsis.circle")
           }.menuStyle(.borderlessButton).fixedSize().help("Importer ou exporter")
           Button {
-            session.lock()
+            session.lock(background: true)
           } label: {
             Label("Verrouiller", systemImage: "lock")
           }
@@ -266,7 +397,7 @@ struct NotebooksPage: View {
             VStack(spacing: 0) {
               HStack {
                 Button {
-                  session.flush()
+                  session.checkpoint()
                 } label: {
                   Label(
                     session.dirty ? "Enregistrer" : "Enregistré",
@@ -335,28 +466,31 @@ struct NotebooksPage: View {
           confirm = false
         }
       }
-      .onDisappear { session.lock() }
+      .onDisappear { session.lock(background: true) }
       .onReceive(NotificationCenter.default.publisher(for: NSWindow.willMiniaturizeNotification)) {
-        _ in session.lock()
+        _ in session.lock(background: true)
       }
       .onReceive(
         NSWorkspace.shared.notificationCenter.publisher(
           for: NSWorkspace.sessionDidResignActiveNotification)
-      ) { _ in session.lock() }
+      ) { _ in session.lock(background: true) }
       .onReceive(
         NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
       ) { _ in
-        if session.unlocked { session.lock() }
+        if session.unlocked { session.lock(background: true) }
       }
       .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification))
-    { _ in session.lock() }
+    { _ in
+      session.lock()
+      NoteSession.drain()
+    }
       .onReceive(
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
-      ) { _ in session.lock() }
+      ) { _ in session.lock(background: true) }
       .onReceive(
         NSWorkspace.shared.notificationCenter.publisher(
           for: NSWorkspace.screensDidSleepNotification)
-      ) { _ in session.lock() }
+      ) { _ in session.lock(background: true) }
   }
 }
 
@@ -526,14 +660,25 @@ private struct TransferPanel: View {
       }
       do {
         if action == .legacy {
-          var source = try NoteIO.source(url, limit: 4_194_304, legacy: true)
-          defer { source.resetBytes(in: source.indices) }
-          let rows = try NoteRecovery.legacy(source)
-          let count = try session.merge(rows, legacy: true)
+          let rows = try await Task.detached {
+            var source = try NoteIO.source(url, limit: 4_194_304, legacy: true)
+            defer { source.resetBytes(in: source.indices) }
+            return try NoteRecovery.legacy(source)
+          }.value
+          guard active, session.unlocked, session.generation == generation, !Task.isCancelled else {
+            return
+          }
+          let count = try await session.merge(rows, legacy: true)
+          guard active, session.unlocked, session.generation == generation else { return }
           session.notice = "Import vérifié · \(count) ajout(s). Original en clair conservé."
         } else {
           let file =
-            action == .restore ? try NoteIO.source(url, limit: NoteVault.limit + 96) : Data()
+            action == .restore
+            ? try await Task.detached { try NoteIO.source(url, limit: NoteVault.limit + 96) }.value
+            : Data()
+          guard active, session.unlocked, session.generation == generation, !Task.isCancelled else {
+            return
+          }
           let salt = try action == .export ? NoteRecovery.newSalt() : NoteRecovery.salt(file)
           let password = phrase
           let key = try await Task.detached(priority: .userInitiated) {
@@ -543,15 +688,26 @@ private struct TransferPanel: View {
             return
           }
           if action == .export {
-            try NoteRecovery.export(session.notes, to: url, salt: salt, key: key)
+            let payload = try await Task.detached { [items = session.notes] in
+              try NoteRecovery.prepare(items, salt: salt, key: key)
+            }.value
+            guard active, session.unlocked, session.generation == generation, !Task.isCancelled
+            else { return }
+            try await session.publishExport(payload, to: url)
             session.notice = "Copie chiffrée vérifiée."
           } else {
-            let count = try session.merge(NoteRecovery.open(file, key: key))
+            let rows = try await Task.detached { try NoteRecovery.open(file, key: key) }.value
+            guard active, session.unlocked, session.generation == generation, !Task.isCancelled
+            else { return }
+            let count = try await session.merge(rows)
+            guard active, session.unlocked, session.generation == generation else { return }
             session.notice = "Restauration vérifiée · \(count) ajout(s)."
           }
         }
         dismiss()
-      } catch let e as VaultFailure { error = e.errorDescription } catch {
+      } catch is CancellationError { return } catch let e as VaultFailure {
+        error = e.errorDescription
+      } catch {
         self.error = "Opération interrompue. Vérifie le format et les droits du fichier."
       }
     }
